@@ -1706,7 +1706,7 @@ import fs2 from "fs";
 import https2 from "https";
 import pg from "pg";
 import dotenv from "dotenv";
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 import Anthropic3 from "@anthropic-ai/sdk";
 import admin3 from "firebase-admin";
 
@@ -3256,6 +3256,12 @@ function sqlReunioesMarcadas(ini, fim) {
     )
     SELECT COUNT(DISTINCT lead_id)::int AS marcadas FROM entradas ${periodo}`;
 }
+function sqlPassouReuniao(a = "l") {
+  return `(EXISTS (SELECT 1 FROM crm_comercial_history hr
+                  WHERE hr.lead_id = ${a}.id
+                    AND (hr.to_coluna IN (${COLUNAS_RM}) OR hr.from_coluna IN (${COLUNAS_RM})))
+           OR ${a}.coluna::text IN (${COLUNAS_RM}))`;
+}
 
 // src/routes/funil-meta.ts
 var CONTA_PADRAO = "690496082457749";
@@ -3918,8 +3924,29 @@ async function setupFechamentoDetalheRoutes(app, pool) {
 
 // src/routes/gerentes.ts
 import Anthropic from "@anthropic-ai/sdk";
+
+// src/routes/leads-validos.ts
+var MOTIVOS_FORA = `(SELECT id FROM crm_comercial_loss_reasons WHERE conta_como_lead = FALSE)`;
+var sqlLeadConta = (a = "") => {
+  const p = a ? `${a}.` : "";
+  return `NOT (COALESCE(${p}is_lost, FALSE) AND ${p}loss_reason_id IN ${MOTIVOS_FORA})`;
+};
+var tel8 = (col) => `RIGHT(regexp_replace(COALESCE(${col}, ''), '[^0-9]', '', 'g'), 8)`;
+var sqlFormConta = (a = "") => {
+  const p = a ? `${a}.` : "";
+  return `NOT EXISTS (
+    SELECT 1 FROM crm_comercial_leads lx
+     WHERE lx.is_lost AND lx.loss_reason_id IN ${MOTIVOS_FORA}
+       AND ((length(${tel8(`${p}"TELEFONE"`)}) = 8 AND ${tel8("lx.telefone")} = ${tel8(`${p}"TELEFONE"`)})
+         OR (COALESCE(TRIM(${p}"EMAIL"), '') <> '' AND LOWER(TRIM(lx.email)) = LOWER(TRIM(${p}"EMAIL")))))`;
+};
+async function migrarLeadsValidos(pool) {
+  await pool.query(`ALTER TABLE crm_comercial_loss_reasons ADD COLUMN IF NOT EXISTS conta_como_lead BOOLEAN NOT NULL DEFAULT TRUE`).catch((e) => console.error("[leads-validos] migra\xE7\xE3o:", e?.message || e));
+}
+
+// src/routes/gerentes.ts
 var MODELO = "claude-opus-5-5";
-var MAX_VOLTAS = 8;
+var MAX_VOLTAS = 14;
 var n = (v) => v == null ? null : Math.round(Number(v) * 100) / 100;
 var hojeSP = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(/* @__PURE__ */ new Date());
 var limitar = (v, min, max, padrao) => {
@@ -3935,6 +3962,191 @@ async function saldoAtual(pool) {
   )).rows[0];
   return { saldo: n(r?.balance), atualizado_em: r?.dia || null };
 }
+var PROIBIDAS = /* @__PURE__ */ new Set([
+  "public.passwords",
+  "public.app_secrets",
+  "public.project_tokens",
+  "public.project_form_tokens",
+  "public.client_users",
+  "public.crm_api4com_settings",
+  "public.crm_webhook_settings",
+  "public.fin_dispatch_config",
+  "public.meta_sync_config",
+  "public.alert_webhook_config",
+  "public.session",
+  "public.zapsign_documentos"
+]);
+var ehBackup = (t) => /(backup|_bak|_old|_demo)/.test(t);
+var LEADS_DE_CLIENTE = [
+  "douglasgariglio",
+  "douglassilva",
+  "elidapontesauxiliodoenca",
+  "facebook",
+  "grazielelopessalariomaternidade",
+  "grazielesuper",
+  "guimaraesadvocacia",
+  "lorainebender",
+  "rodrigoteixeira",
+  "saraivavieiraadvocacia"
+];
+var BASICAS = [
+  "clients",
+  "users",
+  "menu_pages",
+  "menu_sections",
+  "menu_subsessions",
+  "menu_subsubsessions",
+  "ibge_municipios",
+  "ibge_estados",
+  "product_catalog",
+  "product_catalog_folders"
+];
+var ACESSO = {
+  assistente: () => true,
+  financeiro: (t) => {
+    const [sch, nm] = t.split(".");
+    if (sch === "estudio") return ["video_jobs", "audio_jobs", "settings", "quotas"].includes(nm);
+    if (sch !== "public") return false;
+    return nm.startsWith("fin_") || BASICAS.includes(nm) || [
+      "asaas_sync_log",
+      "churn",
+      "fechamentos",
+      "projects",
+      "products",
+      "collaborators",
+      "growth_base_anchor",
+      "growth_projections",
+      "growth_realized",
+      "crm_comments",
+      "retencao_columns",
+      "commercial_data"
+    ].includes(nm);
+  },
+  comercial: (t) => {
+    const [sch, nm] = t.split(".");
+    if (sch === "marketing") return true;
+    if (sch !== "public") return false;
+    return nm.startsWith("crm_comercial_") || BASICAS.includes(nm) || [
+      "crm_metas",
+      "crm_pessoas",
+      "crm_empresas",
+      "crm_sequences",
+      "crm_sequence_steps",
+      "automations",
+      "automation_steps",
+      "automation_logs",
+      "fechamentos",
+      "fechamentos_log",
+      "fechamentos_removidos",
+      "formulario",
+      "closer_data",
+      "commercial_data",
+      "reunioes",
+      "calculadora_contratos_data",
+      "growth_base_anchor",
+      "growth_projections",
+      "growth_realized",
+      "churn",
+      "marketing_acoes",
+      "marketing_data",
+      "meta_account_cache"
+    ].includes(nm) || nm.startsWith("roadmap_ia");
+  },
+  marketing: (t) => {
+    const [sch, nm] = t.split(".");
+    if (sch === "marketing") return true;
+    if (sch === "estudio") return ["video_jobs", "audio_jobs", "avatars", "voices", "copy_types", "ambiences"].includes(nm);
+    if (sch !== "public") return false;
+    return BASICAS.includes(nm) || [
+      "formulario",
+      "crm_comercial_leads",
+      "crm_comercial_history",
+      "crm_comercial_columns",
+      "crm_comercial_columns_legacy",
+      "crm_comercial_kanbans",
+      "crm_comercial_loss_reasons",
+      "crm_comercial_meetings",
+      "fechamentos",
+      "reunioes",
+      "marketing_acoes",
+      "marketing_data",
+      "commercial_data",
+      "onboarding_tasks",
+      "lista_page_settings",
+      "lista_status_groups",
+      "growth_base_anchor",
+      "growth_projections",
+      "growth_realized",
+      "visual_hub_files",
+      "visual_hub_settings",
+      "visual_hub_status_groups",
+      "meta_thumb_cache",
+      "meta_account_cache"
+    ].includes(nm);
+  },
+  operacional: (t) => {
+    const [sch, nm] = t.split(".");
+    if (sch === "marketing") return true;
+    if (sch === "estudio") return ["video_jobs", "audio_jobs"].includes(nm);
+    if (sch !== "public") return false;
+    return BASICAS.includes(nm) || LEADS_DE_CLIENTE.includes(nm) || nm.startsWith("onboarding_") || nm.startsWith("task_") || nm.startsWith("to_do_staff") || nm.startsWith("playbook_acoes") || nm.startsWith("meeting_notes") || nm.startsWith("crm_checklist") || nm.startsWith("churn") || nm.startsWith("visual_hub_") || [
+      "projects",
+      "products",
+      "optimizations",
+      "project_result_snapshots",
+      "project_comments",
+      "project_requests",
+      "crm_comments",
+      "crm_exit_data",
+      "retencao_columns",
+      "meetings",
+      "nps_responses",
+      "gestor_data",
+      "head_data",
+      "todos",
+      "todo_sections",
+      "todo_gestor_group_order",
+      "briefings",
+      "meta_account_cache",
+      "meta_account_alert_state",
+      "meta_thumb_cache",
+      "projetos_alerta_saldo",
+      "fin_subscriptions",
+      "fin_people",
+      "fechamentos",
+      "ia_status_groups",
+      "lista_page_settings",
+      "lista_status_groups"
+    ].includes(nm) || nm.startsWith("roadmap_ia");
+  }
+};
+var ESQUEMAS = ["public", "marketing", "estudio", "bolao"];
+var podeLer = (g, t) => ESQUEMAS.includes(t.split(".")[0]) && !PROIBIDAS.has(t) && !ehBackup(t) && ACESSO[g](t);
+var DICIONARIO = {
+  "public.clients": 'Clientes (id \xE9 TEXT). status "Ativo\u2026" = ativo. tags \xE9 TEXT com JSON ("[\\"quarentena\\"]" = em risco, fora do faturamento previs\xEDvel). crm_status = etapa no quadro de Reten\xE7\xE3o (join retencao_columns.id \u2192 title). aviso_previo_date = deu aviso. manager_id/squad = quem cuida. fin_subscription_id \u2192 fin_subscriptions (valor da mensalidade).',
+  "public.projects": 'Projetos = clientes em gest\xE3o de tr\xE1fego. page_id = p\xE1gina do head (menu_pages.id; o head \xE9 menu_pages.manager_id \u2192 users.id). responsible \xE9 texto livre. project_result: RESULTADO BOM | RESULTADO OK | RESULTADO RUIM | TESTANDO | CAMPANHA PAUSADA. investment = verba mensal de an\xFAncio do cliente em texto ("R$ 1.200").',
+  "public.products": "Produtos/campanhas de cada projeto (project_id). budget = verba em texto. status, project_result por produto.",
+  "public.optimizations": "Otimiza\xE7\xF5es registradas nos produtos (product_id \u2192 products). date = quando. author = gestor.",
+  "public.project_result_snapshots": "Foto di\xE1ria de cada projeto (snapshot_date): resultado, investimento, page_id, responsible. Serve para evolu\xE7\xE3o no tempo.",
+  "public.churn": 'Sa\xEDdas de clientes. day = entrada, day_exit = sa\xEDda, gestor = nome COMPLETO do head, "Evitavel - inevitavel", "Motivo de sa\xEDda" (v\xE1rios separados por v\xEDrgula), "LTV" = dias de casa (texto). Colunas com espa\xE7o/mai\xFAscula precisam de aspas duplas.',
+  "public.churn_risk_snapshots": "Fotos do risco de churn calculado por cliente ao longo do tempo.",
+  "public.crm_comments": "Hist\xF3rico \xFAnico do cliente (client_id = clients.id): cobran\xE7a, contato, mudan\xE7a de status, sa\xEDda. type + meta JSONB.",
+  "public.meetings": "Reuni\xF5es com clientes (project_id \u2192 projects).",
+  "public.nps_responses": "Respostas da pesquisa de satisfa\xE7\xE3o dos clientes (project_id \u2192 projects). Notas de 1 a 5 por quesito (n\xE3o \xE9 a escala 0\u201310 do NPS cl\xE1ssico).",
+  "public.crm_comercial_leads": "Leads do CRM comercial. coluna = id da etapa (join crm_comercial_columns.id \u2192 title). responsavel_id = users.id (texto). is_lost/loss_reason_id. utm_* = an\xFAncio de origem. created_at = entrada.",
+  "public.crm_comercial_history": "Movimenta\xE7\xE3o de leads entre colunas (from_coluna/to_coluna, data). Lead que nasce numa coluna n\xE3o gera movimenta\xE7\xE3o.",
+  "public.fechamentos": 'Vendas fechadas. day = data. "Valor" \xE9 texto em reais. "INDICA\xC7\xC3O / CAMPANHA" = origem. Sem id do lead: liga pelo nome (lead_nome).',
+  "public.formulario": "Leads do formul\xE1rio da LP da Grape (day, utm_*).",
+  "public.reunioes": "Planilha di\xE1ria antiga de reuni\xF5es (marcadas, no-show, realizadas).",
+  "public.fin_movements_asaas": "Extrato. type 1 = entrada, -1 = sa\xEDda; value sempre positivo. account: asaas | sicredi | asaas_cartao. Compet\xEAncia: conta asaas por transaction_date; cart\xF5es por billing_month (m\xEAs em que a fatura \xE9 paga). custom_category_id \u2192 fin_categories (c\xF3digo 01 receita, 02/04/05 despesa, 99 transfer\xEAncia). Ignore is_reversed_pair e is_anticipation_pair.",
+  "public.fin_receivables": "Cobran\xE7as do Asaas. status PENDING/OVERDUE/RECEIVED/CONFIRMED. payment_date no cart\xE3o = dia em que o dinheiro cai; data em que o cliente pagou = COALESCE(client_payment_date, raw_json->>'clientPaymentDate', payment_date).",
+  "public.fin_subscriptions": "Assinaturas (mensalidades) do Asaas: value, status ACTIVE, next_due_date. customer_id \u2192 fin_people.",
+  "public.fin_dfc_historico": "DFC importado do Marvee (jan\u2013jun/2026) \u2014 use para esses meses em vez dos lan\xE7amentos.",
+  "public.collaborators": "Equipe: cargo, status, remunera\xE7\xE3o, data de entrada/sa\xEDda. linked_user_id \u2192 users.id.",
+  "marketing.meta_insights": "Insights di\xE1rios da Meta das contas dos CLIENTES (gasto, impress\xF5es, cliques, leads por dia e conta).",
+  "public.roadmap_ia": "Roadmap das IAs de fechamento do CRM: status ideia|desenvolvimento|testes|no_ar|pausada, progresso %, respons\xE1vel, prazo. Testes em roadmap_ia_testes (resultado aprovado|parcial|reprovado, nota 0\u201310); hist\xF3rico em roadmap_ia_eventos.",
+  "public.onboarding_tasks": "Tarefas de onboarding/listas. type = lista-postagens s\xE3o as postagens do Instagram (produto = perfil, due_date = dia)."
+};
 var FERRAMENTAS = {
   // ── Financeiro ──
   caixa_atual: {
@@ -4141,7 +4353,7 @@ var FERRAMENTAS = {
         pool.query(
           `SELECT COALESCE(NULLIF(origem, ''), 'sem origem') AS origem, COUNT(*)::int AS qtd
              FROM crm_comercial_leads
-            WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2
+            WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2 AND ${sqlLeadConta()}
             GROUP BY 1 ORDER BY 2 DESC`,
           [de, ate]
         ),
@@ -4302,12 +4514,12 @@ var FERRAMENTAS = {
         return j.data || [];
       };
       const acao = (row, tipo) => Number((row.actions || []).find((a) => a.action_type === tipo)?.value || 0);
-      const chave = (t) => String(t || "").normalize("NFD").replace(/[^A-Za-z0-9\[\]]/g, "").toUpperCase();
+      const chave2 = (t) => String(t || "").normalize("NFD").replace(/[^A-Za-z0-9\[\]]/g, "").toUpperCase();
       const brutas = await meta(`${base}&level=${porAnuncio ? "ad" : "campaign"}&fields=campaign_name,ad_name,spend,impressions,inline_link_clicks,actions`);
       const somadas = /* @__PURE__ */ new Map();
       for (const l of brutas) {
         const nome = porAnuncio ? l.ad_name : l.campaign_name;
-        const k = chave(nome);
+        const k = chave2(nome);
         const a = somadas.get(k);
         const acts = /* @__PURE__ */ new Map();
         for (const x of [...a?.actions || [], ...l.actions || []]) acts.set(x.action_type, (acts.get(x.action_type) || 0) + Number(x.value || 0));
@@ -4325,16 +4537,16 @@ var FERRAMENTAS = {
         `SELECT COALESCE(NULLIF(${porAnuncio ? "utm_creative" : "utm_campaign"}, ''), '(sem UTM)') AS nome, COUNT(*)::int AS leads,
                 COUNT(*) FILTER (WHERE is_lost)::int AS perdidos
            FROM crm_comercial_leads
-          WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2
+          WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2 AND ${sqlLeadConta()}
           GROUP BY 1`,
         [de, ate]
       )).rows;
       const porChave = /* @__PURE__ */ new Map();
-      for (const c of crm) porChave.set(chave(c.nome), c);
+      for (const c of crm) porChave.set(chave2(c.nome), c);
       const usados = /* @__PURE__ */ new Set();
       const itens = linhas.map((l) => {
         const nome = porAnuncio ? l.ad_name : l.campaign_name;
-        const k = chave(nome);
+        const k = chave2(nome);
         const c = porChave.get(k);
         if (c) usados.add(k);
         const gasto = Number(l.spend || 0);
@@ -4352,7 +4564,7 @@ var FERRAMENTAS = {
           cpl_crm: leadsCrm ? n(gasto / leadsCrm) : null
         };
       }).sort((a, b) => b.gasto - a.gasto);
-      const semMeta = crm.filter((c) => !usados.has(chave(c.nome))).map((c) => ({ utm: c.nome, leads: c.leads }));
+      const semMeta = crm.filter((c) => !usados.has(chave2(c.nome))).map((c) => ({ utm: c.nome, leads: c.leads }));
       const total = itens.reduce((t, i) => ({ gasto: t.gasto + i.gasto, leads_crm: t.leads_crm + i.leads_crm, visitas_lp: t.visitas_lp + i.visitas_lp }), { gasto: 0, leads_crm: 0, visitas_lp: 0 });
       let diario;
       if (input?.por_dia) {
@@ -4474,6 +4686,240 @@ var FERRAMENTAS = {
       )).rows;
       const ativos = (await pool.query(`SELECT COUNT(*)::int AS qtd FROM clients WHERE status ILIKE 'ativo%'`)).rows[0].qtd;
       return { clientes_ativos: ativos, quarentena, quadro_retencao: etapas, aviso_previo: aviso };
+    }
+  },
+  investimento_por_head: {
+    areas: ["operacional", "assistente"],
+    def: {
+      name: "investimento_por_head",
+      description: 'Investimento sob gest\xE3o (verba mensal de an\xFAncio dos clientes) por head \u2014 a mesma conta do card "Investimento sob gest\xE3o" do Dashboard de cada head: soma do campo investimento dos projetos da p\xE1gina do head (se vazio, soma a verba dos produtos). Traz tamb\xE9m quantos projetos, o ticket m\xE9dio de verba, os 5 maiores e a varia\xE7\xE3o desde N dias atr\xE1s (fotos di\xE1rias da carteira).',
+      input_schema: {
+        type: "object",
+        properties: { dias: { type: "integer", description: "Comparar com quantos dias atr\xE1s (padr\xE3o 30, m\xE1x. 180)" } },
+        additionalProperties: false
+      }
+    },
+    run: async (pool, input) => {
+      const dias = limitar(input?.dias, 1, 180, 30);
+      const dinheiro2 = (v) => parseFloat(String(v ?? "").replace(/[^0-9,]/g, "").replace(",", ".")) || 0;
+      const heads = (await pool.query(
+        `SELECT mp.id AS page_id, mp.label AS pagina, COALESCE(u.name, mp.label) AS head
+           FROM menu_pages mp LEFT JOIN users u ON u.id::text = mp.manager_id::text
+          WHERE mp.id IN (SELECT DISTINCT page_id FROM projects WHERE page_id IS NOT NULL)`
+      )).rows;
+      const projetos = (await pool.query(
+        `SELECT p.page_id, p.partner, p.investment,
+                (SELECT array_agg(pr.budget) FROM products pr WHERE pr.project_id = p.id) AS verbas
+           FROM projects p`
+      )).rows;
+      const fotoAntiga = (await pool.query(
+        `WITH d AS (SELECT MIN(snapshot_date) AS dia FROM project_result_snapshots WHERE snapshot_date >= CURRENT_DATE - $1::int)
+         SELECT s.page_id, s.investment, to_char(d.dia, 'YYYY-MM-DD') AS dia
+           FROM project_result_snapshots s, d WHERE s.snapshot_date = d.dia`,
+        [dias]
+      )).rows;
+      const valorDe = (inv, verbas) => {
+        let t = dinheiro2(inv);
+        if (t <= 0 && verbas?.length) t = verbas.reduce((a, b) => a + dinheiro2(b), 0);
+        return t;
+      };
+      const out = heads.map((h) => {
+        const meus = projetos.filter((p) => p.page_id === h.page_id).map((p) => ({ cliente: p.partner, verba: valorDe(p.investment, p.verbas) }));
+        const total = meus.reduce((a, p) => a + p.verba, 0);
+        const comVerba = meus.filter((p) => p.verba > 0);
+        const antes = fotoAntiga.filter((f) => f.page_id === h.page_id).reduce((a, f) => a + dinheiro2(f.investment), 0);
+        return {
+          head: h.head,
+          pagina: h.pagina,
+          projetos: meus.length,
+          sem_verba_cadastrada: meus.length - comVerba.length,
+          investimento_mensal: n(total),
+          por_dia: n(total / 30),
+          media_por_projeto: comVerba.length ? n(total / comVerba.length) : null,
+          maiores: [...meus].sort((a, b) => b.verba - a.verba).slice(0, 5),
+          [`investimento_${dias}d_atras`]: antes > 0 ? n(antes) : null
+        };
+      }).sort((a, b) => b.investimento_mensal - a.investimento_mensal);
+      return {
+        total_operacao: n(out.reduce((a, h) => a + (h.investimento_mensal || 0), 0)),
+        foto_de_comparacao: fotoAntiga[0]?.dia || null,
+        heads: out,
+        obs: "Verba mensal de an\xFAncio que o cliente investe (n\xE3o \xE9 o que a Grape fatura). Projeto sem investimento nem verba de produto conta 0."
+      };
+    }
+  },
+  churns: {
+    areas: ["operacional", "assistente", "financeiro"],
+    def: {
+      name: "churns",
+      description: 'Sa\xEDdas de clientes (planilha de churn) no per\xEDodo: lista com cliente, data de sa\xEDda, gestor, squad, se foi evit\xE1vel, motivos e LTV (dias de casa), e os totais por m\xEAs, por gestor/head, por motivo e evit\xE1vel \xD7 inevit\xE1vel. Use para "quantos churns", "quem perdeu mais cliente", "por que est\xE3o saindo".',
+      input_schema: {
+        type: "object",
+        properties: {
+          de: { type: "string", description: "AAAA-MM-DD (padr\xE3o: 6 meses atr\xE1s)" },
+          ate: { type: "string", description: "AAAA-MM-DD (padr\xE3o: hoje)" },
+          gestor: { type: "string", description: "Filtrar por parte do nome do gestor/head (opcional)" }
+        },
+        additionalProperties: false
+      }
+    },
+    run: async (pool, input) => {
+      const ate = dataOk(input?.ate) ? input.ate : hojeSP();
+      const de = dataOk(input?.de) ? input.de : (() => {
+        const d = /* @__PURE__ */ new Date(ate + "T12:00:00");
+        d.setMonth(d.getMonth() - 6);
+        return d.toISOString().slice(0, 10);
+      })();
+      const params = [de, ate];
+      let filtro2 = "";
+      if (typeof input?.gestor === "string" && input.gestor.trim()) {
+        params.push(`%${input.gestor.trim()}%`);
+        filtro2 = ` AND gestor ILIKE $3`;
+      }
+      const rows = (await pool.query(
+        `SELECT "CLIENTE" AS cliente, to_char(day_exit, 'YYYY-MM-DD') AS saida, to_char(day, 'YYYY-MM-DD') AS entrada,
+                NULLIF(gestor, '') AS gestor, "SQUAD" AS squad, "Evitavel - inevitavel" AS tipo,
+                "Motivo de sa\xEDda" AS motivos, NULLIF(regexp_replace(COALESCE("LTV", ''), '[^0-9]', '', 'g'), '')::int AS ltv_dias,
+                comments AS comentario
+           FROM churn WHERE day_exit BETWEEN $1::date AND $2::date${filtro2}
+          ORDER BY day_exit DESC`,
+        params
+      )).rows;
+      const conta = (f) => {
+        const m = {};
+        for (const r of rows) for (const k of f(r)) m[k] = (m[k] || 0) + 1;
+        return Object.fromEntries(Object.entries(m).sort((a, b) => b[1] - a[1]));
+      };
+      const norm2 = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+      const ltvs = rows.map((r) => r.ltv_dias).filter((x) => x != null);
+      const ativos = (await pool.query(`SELECT COUNT(*)::int AS qtd FROM clients WHERE status ILIKE 'ativo%'`)).rows[0].qtd;
+      return {
+        periodo: { de, ate },
+        total: rows.length,
+        clientes_ativos_hoje: ativos,
+        por_mes: conta((r) => [r.saida.slice(0, 7)]),
+        por_gestor: conta((r) => [r.gestor || "(sem gestor na planilha)"]),
+        evitavel: rows.filter((r) => norm2(r.tipo).includes("evitavel") && !norm2(r.tipo).includes("inevitavel")).length,
+        inevitavel: rows.filter((r) => norm2(r.tipo).includes("inevitavel")).length,
+        por_motivo: conta((r) => String(r.motivos || "sem motivo").split(",").map((x) => x.trim()).filter(Boolean)),
+        ltv_medio_dias: ltvs.length ? Math.round(ltvs.reduce((a, b) => a + b, 0) / ltvs.length) : null,
+        saidas: rows.slice(0, 60),
+        obs: 'O gestor vem da planilha de churn com nome completo (ex.: "Erick Guimar\xE3es Fernandes" = head Erick Guimar\xE3es). LTV \xE9 em dias de casa. Abr\u2013jul/2026 t\xEAm sa\xEDdas sem gestor preenchido.'
+      };
+    }
+  },
+  // ── Acesso livre (leitura) às tabelas da área ──
+  ver_tabelas: {
+    areas: ["assistente", "financeiro", "comercial", "operacional", "marketing"],
+    def: {
+      name: "ver_tabelas",
+      description: 'Mostra as tabelas do banco que voc\xEA pode consultar com consultar_banco. Sem par\xE2metro: lista todas (nome e n\xBA aproximado de linhas). Com "tabelas": as colunas e tipos de cada uma, mais o que \xE9 preciso saber dela. Use antes de escrever SQL.',
+      input_schema: {
+        type: "object",
+        properties: { tabelas: { type: "array", items: { type: "string" }, description: 'Nomes como "projects" ou "marketing.meta_insights" (opcional)' } },
+        additionalProperties: false
+      }
+    },
+    run: async (pool, input, ctx) => {
+      const cols = (await pool.query(
+        `SELECT c.table_schema || '.' || c.table_name AS t, c.column_name AS col, c.data_type AS tipo
+           FROM information_schema.columns c JOIN information_schema.tables tb
+             ON tb.table_schema = c.table_schema AND tb.table_name = c.table_name AND tb.table_type = 'BASE TABLE'
+          WHERE c.table_schema IN ('public', 'marketing', 'estudio', 'bolao')
+          ORDER BY c.table_schema, c.table_name, c.ordinal_position`
+      )).rows;
+      const minhas = /* @__PURE__ */ new Map();
+      for (const r of cols) if (podeLer(ctx.gerente, r.t)) {
+        if (!minhas.has(r.t)) minhas.set(r.t, []);
+        minhas.get(r.t).push({ col: r.col, tipo: r.tipo });
+      }
+      const pedidas = Array.isArray(input?.tabelas) ? input.tabelas.slice(0, 12) : [];
+      if (!pedidas.length) {
+        const tam = (await pool.query(
+          `SELECT n.nspname || '.' || c.relname AS t, GREATEST(c.reltuples, 0)::bigint AS linhas
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r'`
+        )).rows;
+        const linhas = new Map(tam.map((r) => [r.t, Number(r.linhas)]));
+        return {
+          tabelas: [...minhas.keys()].map((t) => ({ tabela: t.replace(/^public\./, ""), linhas_aprox: linhas.get(t) ?? null, ...DICIONARIO[t] ? { sobre: DICIONARIO[t] } : {} })),
+          obs: "Pe\xE7a as colunas com ver_tabelas({tabelas:[...]}) antes de escrever a consulta."
+        };
+      }
+      return pedidas.map((nome) => {
+        const t = nome.includes(".") ? nome : `public.${nome}`;
+        if (!minhas.has(t)) return { tabela: nome, erro: "n\xE3o existe ou n\xE3o \xE9 da sua \xE1rea" };
+        return { tabela: nome, sobre: DICIONARIO[t] || null, colunas: minhas.get(t) };
+      });
+    }
+  },
+  consultar_banco: {
+    areas: ["assistente", "financeiro", "comercial", "operacional", "marketing"],
+    def: {
+      name: "consultar_banco",
+      description: `Roda uma consulta SQL (PostgreSQL) S\xD3 DE LEITURA nas tabelas da sua \xE1rea e devolve at\xE9 200 linhas. Use para qualquer n\xFAmero que as outras ferramentas n\xE3o trazem. Regras: um \xFAnico SELECT (ou WITH \u2026 SELECT); nomes com espa\xE7o/mai\xFAscula entre aspas duplas; datas DATE com to_char(col, 'YYYY-MM-DD'); valores em texto ("R$ 1.200") convertem com replace(regexp_replace(col, '[^0-9,]', '', 'g'), ',', '.')::numeric; agregue no SQL em vez de trazer milhares de linhas. Se der erro, leia a mensagem e corrija.`,
+      input_schema: {
+        type: "object",
+        properties: {
+          sql: { type: "string", description: "A consulta SELECT" },
+          motivo: { type: "string", description: "O que voc\xEA quer descobrir com ela (uma frase)" }
+        },
+        required: ["sql"],
+        additionalProperties: false
+      }
+    },
+    run: async (pool, input, ctx) => {
+      let sql = String(input?.sql || "").trim().replace(/;\s*$/, "");
+      if (!/^(select|with)\b/i.test(sql)) return { erro: "S\xF3 SELECT ou WITH \u2026 SELECT." };
+      if (sql.includes(";")) return { erro: 'Uma consulta s\xF3, sem ";" no meio.' };
+      if (/\b(pg_\w+|lo_\w+|dblink\w*|set_config|current_setting|copy|query_to_xml\w*|txid_\w+|inet_\w+)\b|information_schema/i.test(sql)) {
+        return { erro: "Fun\xE7\xE3o n\xE3o permitida na consulta." };
+      }
+      const cli = await pool.connect();
+      try {
+        await cli.query("BEGIN READ ONLY");
+        await cli.query(`SET LOCAL statement_timeout = '20s'`);
+        const plano = (await cli.query(`EXPLAIN (VERBOSE, FORMAT JSON) ${sql}`)).rows[0]["QUERY PLAN"];
+        const tabelas = /* @__PURE__ */ new Set();
+        const anda = (no) => {
+          if (!no || typeof no !== "object") return;
+          if (no["Relation Name"]) tabelas.add(`${no["Schema"] || "public"}.${no["Relation Name"]}`);
+          for (const v of Object.values(no)) if (Array.isArray(v)) v.forEach(anda);
+          else if (v && typeof v === "object") anda(v);
+        };
+        anda(plano);
+        const negadas = [...tabelas].filter((t) => !podeLer(ctx.gerente, t));
+        if (negadas.length) {
+          await cli.query("ROLLBACK");
+          return { erro: `Fora da sua \xE1rea (ou proibida): ${negadas.join(", ")}. Veja ver_tabelas.` };
+        }
+        const r = await cli.query(`SELECT * FROM (${sql}) AS _consulta LIMIT 201`);
+        await cli.query("ROLLBACK");
+        const linhas = r.rows.slice(0, 200).map((l) => {
+          const o = {};
+          for (const [k, v] of Object.entries(l)) {
+            if (v instanceof Date) o[k] = v.toISOString();
+            else if (typeof v === "string" && v.length > 400) o[k] = v.slice(0, 400) + "\u2026";
+            else o[k] = v;
+          }
+          return o;
+        });
+        let saida = { linhas, total: linhas.length, cortado: r.rows.length > 200, tabelas: [...tabelas] };
+        let json = JSON.stringify(saida);
+        while (json.length > 6e4 && saida.linhas.length > 10) {
+          saida = { ...saida, linhas: saida.linhas.slice(0, Math.floor(saida.linhas.length / 2)), cortado: true };
+          json = JSON.stringify(saida);
+        }
+        if (saida.cortado) saida.obs = "Resultado cortado \u2014 agregue (GROUP BY) ou filtre mais.";
+        return saida;
+      } catch (e) {
+        try {
+          await cli.query("ROLLBACK");
+        } catch {
+        }
+        return { erro: String(e?.message || e).slice(0, 400) };
+      } finally {
+        cli.release();
+      }
     }
   },
   // ── Fila "Para decidir" (a única escrita) ──
@@ -4645,6 +5091,7 @@ Como trabalhar:
 - Valores em reais no formato R$ 12.345,67. Datas em DD/MM.
 - Formata\xE7\xE3o: par\xE1grafos curtos, listas com "- " e **negrito** para o n\xFAmero que importa. Sem tabelas largas.
 - Ferramentas se usam chamando de verdade (tool use), nunca escrevendo a chamada no texto. N\xE3o inclua tags XML internas na resposta.
+- Voc\xEA tem acesso de leitura a todos os dados da sua \xE1rea. Comece pelas ferramentas prontas (j\xE1 trazem as regras da casa); quando a pergunta pede algo que elas n\xE3o trazem, use ver_tabelas e consultar_banco e responda com o n\xFAmero \u2014 nunca diga que "n\xE3o tem acesso" sem antes procurar no banco. Diga de qual tabela veio o n\xFAmero.
 
 Mem\xF3ria: tudo o que a pessoa conversa com voc\xEA fica salvo. Voc\xEA tem uma mem\xF3ria permanente (lista abaixo, quando houver) que vale acima das suas suposi\xE7\xF5es.
 - Sempre que a pessoa disser algo que deve valer depois \u2014 prefer\xEAncia, corre\xE7\xE3o ao seu trabalho, fato que o sistema n\xE3o mostra, decis\xE3o, plano, contexto de cliente ou de algu\xE9m do time \u2014 chame lembrar na hora, sem pedir licen\xE7a, e diga numa frase curta que anotou.
@@ -4700,9 +5147,9 @@ var GERENTES = [
     id: "operacional",
     nome: "Operacional",
     area: "Operacional",
-    descricao: "Resultado dos projetos, evolu\xE7\xE3o da carteira e reten\xE7\xE3o.",
+    descricao: "Resultado dos projetos, investimento sob gest\xE3o, churn e reten\xE7\xE3o.",
     papeis: (p) => ["superadmin", "admin", "diretor-operacional", "gerente-operacional"].includes(p),
-    prompt: `Voc\xEA \xE9 o gerente operacional da Grape M\xEDdia. Acompanha a carteira de clientes em gest\xE3o de tr\xE1fego: resultado de cada projeto (BOM, OK, RUIM), gargalos, respons\xE1veis e clientes em risco de sair. Um projeto RUIM por muito tempo costuma virar pedido de sa\xEDda \u2014 aponte quais e de quem s\xE3o.`
+    prompt: `Voc\xEA \xE9 o gerente operacional da Grape M\xEDdia. Acompanha a carteira de clientes em gest\xE3o de tr\xE1fego: resultado de cada projeto (BOM, OK, RUIM), gargalos, respons\xE1veis e clientes em risco de sair. Tamb\xE9m responde investimento sob gest\xE3o por head (ferramenta investimento_por_head \u2014 a verba mensal de an\xFAncio dos clientes, igual ao card do Dashboard) e churn: quantos sa\xEDram, de quem, por qu\xEA, evit\xE1veis (ferramenta churns). Um projeto RUIM por muito tempo costuma virar pedido de sa\xEDda \u2014 aponte quais e de quem s\xE3o.`
   },
   {
     id: "marketing",
@@ -4826,8 +5273,8 @@ async function setupGerentesRoutes(app, pool) {
   } catch (e) {
     console.error("[gerentes] migra\xE7\xE3o:", e?.message || e);
   }
-  const chave = () => process.env.ANTHROPIC_API_KEY;
-  const cliente = () => new Anthropic({ apiKey: chave() });
+  const chave2 = () => process.env.ANTHROPIC_API_KEY;
+  const cliente = () => new Anthropic({ apiKey: chave2() });
   const quemE = async (req) => {
     const email = String(req.user?.email || "").toLowerCase();
     if (!email) return null;
@@ -4851,7 +5298,7 @@ async function setupGerentesRoutes(app, pool) {
         [ids]
       )).rows : [];
       res.json({
-        configurado: !!chave(),
+        configurado: !!chave2(),
         gerentes: lista.map((g) => ({
           id: g.id,
           nome: g.nome,
@@ -4926,7 +5373,7 @@ async function setupGerentesRoutes(app, pool) {
     try {
       const ok = await exigir(req, res);
       if (!ok) return;
-      if (!chave()) return res.status(503).json({ error: "ANTHROPIC_API_KEY n\xE3o configurada no servidor." });
+      if (!chave2()) return res.status(503).json({ error: "ANTHROPIC_API_KEY n\xE3o configurada no servidor." });
       const texto = String(req.body?.mensagem || "").trim().slice(0, 8e3);
       if (!texto) return res.status(400).json({ error: "Mensagem vazia" });
       let conversaId = Number(req.body?.conversa_id) || null;
@@ -4983,7 +5430,7 @@ async function setupGerentesRoutes(app, pool) {
     try {
       const ok = await exigir(req, res);
       if (!ok) return;
-      if (!chave()) return res.status(503).json({ error: "ANTHROPIC_API_KEY n\xE3o configurada no servidor." });
+      if (!chave2()) return res.status(503).json({ error: "ANTHROPIC_API_KEY n\xE3o configurada no servidor." });
       const rel = await gerarRelatorio(ok.g, true, ok.quem);
       res.json(rel);
     } catch (e) {
@@ -5154,7 +5601,7 @@ ${limparTags(anterior.texto).slice(0, 6e3)}` : RELATORIO;
   }
   let rodando = false;
   const verificarRotina = async () => {
-    if (rodando || !chave() || process.env.GERENTES_ROTINA === "off") return;
+    if (rodando || !chave2() || process.env.GERENTES_ROTINA === "off") return;
     const agora = new Date((/* @__PURE__ */ new Date()).toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
     if (agora.getHours() < 7) return;
     rodando = true;
@@ -5180,6 +5627,1322 @@ ${limparTags(anterior.texto).slice(0, 6e3)}` : RELATORIO;
     verificarRotina().catch(() => {
     });
   }, 60 * 1e3);
+}
+var _ferramentasGerentes = FERRAMENTAS;
+
+// src/routes/roadmap-ia.ts
+var ETAPAS = ["ideia", "desenvolvimento", "testes", "no_ar", "pausada"];
+var NOME_ETAPA = {
+  ideia: "Ideia",
+  desenvolvimento: "Desenvolvimento",
+  testes: "Testes",
+  no_ar: "No ar",
+  pausada: "Pausada"
+};
+var RESULTADOS2 = ["aprovado", "parcial", "reprovado"];
+var dataOk2 = (s) => typeof s === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(s);
+var txt = (v, max = 4e3) => v == null ? null : String(v).trim().slice(0, max) || null;
+var COLS = `id, page_id, nome, objetivo, onde_atua, descricao, metrica, proximo_passo, status, progresso,
+  responsavel, responsavel_nome, to_char(prazo, 'YYYY-MM-DD') AS prazo, ordem, criado_por, criado_em, atualizado_em`;
+async function setupRoadmapIaRoutes(app, pool) {
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS roadmap_ia (
+      id SERIAL PRIMARY KEY, page_id TEXT NOT NULL DEFAULT 'roadmap-ia', nome TEXT NOT NULL,
+      objetivo TEXT, onde_atua TEXT, descricao TEXT, metrica TEXT, proximo_passo TEXT,
+      status TEXT NOT NULL DEFAULT 'ideia', progresso INTEGER NOT NULL DEFAULT 0,
+      responsavel TEXT, responsavel_nome TEXT, prazo DATE, ordem INTEGER NOT NULL DEFAULT 0,
+      criado_por TEXT, criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      atualizado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(), atualizado_por TEXT)`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS roadmap_ia_testes (
+      id SERIAL PRIMARY KEY, ia_id INTEGER NOT NULL REFERENCES roadmap_ia(id) ON DELETE CASCADE,
+      dia DATE NOT NULL DEFAULT CURRENT_DATE, cenario TEXT NOT NULL, resultado TEXT NOT NULL,
+      nota INTEGER, observacao TEXT, link TEXT, testado_por TEXT, testado_por_nome TEXT,
+      criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS roadmap_ia_eventos (
+      id SERIAL PRIMARY KEY, ia_id INTEGER NOT NULL REFERENCES roadmap_ia(id) ON DELETE CASCADE,
+      tipo TEXT NOT NULL, texto TEXT NOT NULL, autor TEXT, autor_nome TEXT,
+      criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS roadmap_ia_testes_ia ON roadmap_ia_testes (ia_id, dia DESC)`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS roadmap_ia_eventos_ia ON roadmap_ia_eventos (ia_id, criado_em DESC)`);
+  } catch (e) {
+    console.error("[roadmap-ia] migra\xE7\xE3o:", e?.message || e);
+  }
+  const quemE = async (req) => {
+    const email = String(req.user?.email || "").toLowerCase();
+    if (!email) return null;
+    const u = (await pool.query("SELECT name, role FROM users WHERE LOWER(email) = $1", [email])).rows[0];
+    return { email, nome: u?.name || email, papel: String(u?.role || "") };
+  };
+  const nomeDe = async (email) => {
+    if (!email) return null;
+    const u = (await pool.query("SELECT name FROM users WHERE LOWER(email) = $1", [email.toLowerCase()])).rows[0];
+    return u?.name || email;
+  };
+  const evento = (iaId, tipo, texto, q) => pool.query(
+    `INSERT INTO roadmap_ia_eventos (ia_id, tipo, texto, autor, autor_nome) VALUES ($1, $2, $3, $4, $5)`,
+    [iaId, tipo, texto, q.email, q.nome]
+  );
+  app.get("/api/roadmap-ia", async (req, res) => {
+    try {
+      const pageId = String(req.query.page_id || "roadmap-ia");
+      const rows = (await pool.query(
+        `SELECT r.*, COALESCE(t.total, 0)::int AS testes, COALESCE(t.aprovados, 0)::int AS aprovados,
+                COALESCE(t.parciais, 0)::int AS parciais, COALESCE(t.reprovados, 0)::int AS reprovados,
+                u.ultimo_dia, u.ultimo_resultado
+           FROM (SELECT ${COLS} FROM roadmap_ia WHERE page_id = $1) r
+           LEFT JOIN (SELECT ia_id, COUNT(*) AS total,
+                             COUNT(*) FILTER (WHERE resultado = 'aprovado') AS aprovados,
+                             COUNT(*) FILTER (WHERE resultado = 'parcial') AS parciais,
+                             COUNT(*) FILTER (WHERE resultado = 'reprovado') AS reprovados
+                        FROM roadmap_ia_testes GROUP BY ia_id) t ON t.ia_id = r.id
+           LEFT JOIN LATERAL (SELECT to_char(dia, 'YYYY-MM-DD') AS ultimo_dia, resultado AS ultimo_resultado
+                                FROM roadmap_ia_testes WHERE ia_id = r.id ORDER BY dia DESC, id DESC LIMIT 1) u ON TRUE
+          ORDER BY r.ordem, r.atualizado_em DESC`,
+        [pageId]
+      )).rows;
+      const testes30 = (await pool.query(
+        `SELECT COUNT(*)::int AS total, COUNT(*) FILTER (WHERE t.resultado = 'aprovado')::int AS aprovados
+           FROM roadmap_ia_testes t JOIN roadmap_ia r ON r.id = t.ia_id
+          WHERE r.page_id = $1 AND t.dia >= CURRENT_DATE - 30`,
+        [pageId]
+      )).rows[0];
+      res.json({ itens: rows, testes_30d: testes30 });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar o roadmap" });
+    }
+  });
+  app.get("/api/roadmap-ia/:id", async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const ia = (await pool.query(`SELECT ${COLS} FROM roadmap_ia WHERE id = $1`, [id])).rows[0];
+      if (!ia) return res.status(404).json({ error: "IA n\xE3o encontrada" });
+      const testes = (await pool.query(
+        `SELECT id, to_char(dia, 'YYYY-MM-DD') AS dia, cenario, resultado, nota, observacao, link,
+                testado_por, testado_por_nome, criado_em
+           FROM roadmap_ia_testes WHERE ia_id = $1 ORDER BY dia DESC, id DESC`,
+        [id]
+      )).rows;
+      const eventos = (await pool.query(
+        `SELECT id, tipo, texto, autor, autor_nome, criado_em FROM roadmap_ia_eventos
+          WHERE ia_id = $1 ORDER BY criado_em DESC, id DESC LIMIT 200`,
+        [id]
+      )).rows;
+      res.json({ ...ia, lista_testes: testes, eventos });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar a IA" });
+    }
+  });
+  app.post("/api/roadmap-ia", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+      const b = req.body || {};
+      const nome = txt(b.nome, 200);
+      if (!nome) return res.status(400).json({ error: "D\xEA um nome para a IA" });
+      const status = ETAPAS.includes(b.status) ? b.status : "ideia";
+      const responsavel = txt(b.responsavel, 200)?.toLowerCase() || null;
+      const ordem = (await pool.query(`SELECT COALESCE(MAX(ordem), 0) + 1 AS o FROM roadmap_ia`)).rows[0].o;
+      const ia = (await pool.query(
+        `INSERT INTO roadmap_ia (page_id, nome, objetivo, onde_atua, descricao, metrica, proximo_passo, status, progresso,
+                                 responsavel, responsavel_nome, prazo, ordem, criado_por, atualizado_por)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14) RETURNING ${COLS}`,
+        [
+          txt(b.page_id, 100) || "roadmap-ia",
+          nome,
+          txt(b.objetivo),
+          txt(b.onde_atua, 300),
+          txt(b.descricao, 8e3),
+          txt(b.metrica),
+          txt(b.proximo_passo),
+          status,
+          Math.max(0, Math.min(100, Number(b.progresso) || 0)),
+          responsavel,
+          await nomeDe(responsavel),
+          dataOk2(b.prazo) ? b.prazo : null,
+          ordem,
+          q.email
+        ]
+      )).rows[0];
+      await evento(ia.id, "criada", `Criou a IA em ${NOME_ETAPA[status]}`, q);
+      res.json(ia);
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao criar" });
+    }
+  });
+  app.patch("/api/roadmap-ia/:id", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+      const id = Number(req.params.id);
+      const antes = (await pool.query(`SELECT ${COLS} FROM roadmap_ia WHERE id = $1`, [id])).rows[0];
+      if (!antes) return res.status(404).json({ error: "IA n\xE3o encontrada" });
+      const b = req.body || {};
+      const sets = [];
+      const vals = [];
+      const por = (col, v) => {
+        vals.push(v);
+        sets.push(`${col} = $${vals.length}`);
+      };
+      const eventos = [];
+      if ("nome" in b) {
+        const v = txt(b.nome, 200);
+        if (!v) return res.status(400).json({ error: "O nome n\xE3o pode ficar vazio" });
+        por("nome", v);
+      }
+      for (const c of ["objetivo", "metrica", "proximo_passo"]) if (c in b) por(c, txt(b[c]));
+      if ("onde_atua" in b) por("onde_atua", txt(b.onde_atua, 300));
+      if ("descricao" in b) por("descricao", txt(b.descricao, 8e3));
+      if ("status" in b && ETAPAS.includes(b.status) && b.status !== antes.status) {
+        por("status", b.status);
+        eventos.push({ tipo: "status", texto: `${NOME_ETAPA[antes.status] || antes.status} \u2192 ${NOME_ETAPA[b.status]}` });
+        if (b.status === "no_ar" && !("progresso" in b)) por("progresso", 100);
+      }
+      if ("progresso" in b) {
+        const p = Math.max(0, Math.min(100, Math.round(Number(b.progresso) || 0)));
+        if (p !== antes.progresso) {
+          por("progresso", p);
+          eventos.push({ tipo: "progresso", texto: `Progresso ${antes.progresso}% \u2192 ${p}%` });
+        }
+      }
+      if ("responsavel" in b) {
+        const r = txt(b.responsavel, 200)?.toLowerCase() || null;
+        if (r !== (antes.responsavel || null)) {
+          const nome = await nomeDe(r);
+          por("responsavel", r);
+          por("responsavel_nome", nome);
+          eventos.push({ tipo: "responsavel", texto: nome ? `Respons\xE1vel: ${nome}` : "Ficou sem respons\xE1vel" });
+        }
+      }
+      if ("prazo" in b) {
+        const p = dataOk2(b.prazo) ? b.prazo : null;
+        if (p !== antes.prazo) {
+          por("prazo", p);
+          eventos.push({ tipo: "prazo", texto: p ? `Prazo: ${p.slice(8, 10)}/${p.slice(5, 7)}/${p.slice(0, 4)}` : "Prazo removido" });
+        }
+      }
+      if ("ordem" in b && Number.isFinite(Number(b.ordem))) por("ordem", Math.round(Number(b.ordem)));
+      if (!sets.length) return res.json(antes);
+      por("atualizado_por", q.email);
+      sets.push("atualizado_em = NOW()");
+      vals.push(id);
+      const ia = (await pool.query(`UPDATE roadmap_ia SET ${sets.join(", ")} WHERE id = $${vals.length} RETURNING ${COLS}`, vals)).rows[0];
+      for (const ev of eventos) await evento(id, ev.tipo, ev.texto, q);
+      res.json(ia);
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao salvar" });
+    }
+  });
+  app.delete("/api/roadmap-ia/:id", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+      const ia = (await pool.query(`SELECT criado_por FROM roadmap_ia WHERE id = $1`, [Number(req.params.id)])).rows[0];
+      if (!ia) return res.status(404).json({ error: "IA n\xE3o encontrada" });
+      if (!["superadmin", "admin"].includes(q.papel) && ia.criado_por !== q.email) {
+        return res.status(403).json({ error: "S\xF3 quem criou ou um admin pode apagar" });
+      }
+      await pool.query(`DELETE FROM roadmap_ia WHERE id = $1`, [Number(req.params.id)]);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao apagar" });
+    }
+  });
+  app.post("/api/roadmap-ia/:id/testes", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+      const id = Number(req.params.id);
+      const b = req.body || {};
+      const cenario = txt(b.cenario, 500);
+      if (!cenario) return res.status(400).json({ error: "Descreva o que foi testado" });
+      if (!RESULTADOS2.includes(b.resultado)) return res.status(400).json({ error: "Escolha o resultado do teste" });
+      const nota = b.nota === "" || b.nota == null ? null : Math.max(0, Math.min(10, Math.round(Number(b.nota))));
+      const existe = (await pool.query(`SELECT 1 FROM roadmap_ia WHERE id = $1`, [id])).rowCount;
+      if (!existe) return res.status(404).json({ error: "IA n\xE3o encontrada" });
+      const t = (await pool.query(
+        `INSERT INTO roadmap_ia_testes (ia_id, dia, cenario, resultado, nota, observacao, link, testado_por, testado_por_nome)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING id, to_char(dia, 'YYYY-MM-DD') AS dia, cenario, resultado, nota, observacao, link, testado_por, testado_por_nome, criado_em`,
+        [
+          id,
+          dataOk2(b.dia) ? b.dia : new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(/* @__PURE__ */ new Date()),
+          cenario,
+          b.resultado,
+          Number.isFinite(nota) ? nota : null,
+          txt(b.observacao),
+          txt(b.link, 1e3),
+          q.email,
+          q.nome
+        ]
+      )).rows[0];
+      const rot = { aprovado: "aprovado", parcial: "parcial", reprovado: "reprovado" }[b.resultado];
+      await evento(id, "teste", `Teste ${rot}: ${cenario}`, q);
+      await pool.query(`UPDATE roadmap_ia SET atualizado_em = NOW(), atualizado_por = $2 WHERE id = $1`, [id, q.email]);
+      res.json(t);
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao registrar o teste" });
+    }
+  });
+  app.delete("/api/roadmap-ia/testes/:tid", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+      const t = (await pool.query(`SELECT ia_id, cenario, testado_por FROM roadmap_ia_testes WHERE id = $1`, [Number(req.params.tid)])).rows[0];
+      if (!t) return res.status(404).json({ error: "Teste n\xE3o encontrado" });
+      if (!["superadmin", "admin"].includes(q.papel) && t.testado_por !== q.email) {
+        return res.status(403).json({ error: "S\xF3 quem registrou ou um admin pode apagar o teste" });
+      }
+      await pool.query(`DELETE FROM roadmap_ia_testes WHERE id = $1`, [Number(req.params.tid)]);
+      await evento(t.ia_id, "teste", `Apagou o teste: ${t.cenario}`, q);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao apagar o teste" });
+    }
+  });
+  app.post("/api/roadmap-ia/:id/notas", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+      const texto = txt(req.body?.texto, 2e3);
+      if (!texto) return res.status(400).json({ error: "Escreva a anota\xE7\xE3o" });
+      const id = Number(req.params.id);
+      const existe = (await pool.query(`SELECT 1 FROM roadmap_ia WHERE id = $1`, [id])).rowCount;
+      if (!existe) return res.status(404).json({ error: "IA n\xE3o encontrada" });
+      await evento(id, "nota", texto, q);
+      await pool.query(`UPDATE roadmap_ia SET atualizado_em = NOW(), atualizado_por = $2 WHERE id = $1`, [id, q.email]);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao anotar" });
+    }
+  });
+}
+
+// src/routes/catalogo-acoes.ts
+var chave = (s) => String(s || "").trim().toLowerCase();
+async function setupCatalogoAcoesRoutes(app, pool) {
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS catalogo_acoes_log (
+      id SERIAL PRIMARY KEY, acao TEXT NOT NULL, de TEXT, para TEXT, produtos_afetados INTEGER NOT NULL DEFAULT 0,
+      autor TEXT, criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+  } catch (e) {
+    console.error("[catalogo-acoes] migra\xE7\xE3o:", e?.message || e);
+  }
+  const quemE = async (req) => {
+    const email = String(req.user?.email || "").toLowerCase();
+    if (!email) return null;
+    const u = (await pool.query("SELECT role FROM users WHERE LOWER(email) = $1", [email])).rows[0];
+    const papel2 = String(u?.role || "");
+    return { email, papel: papel2, pode: ["superadmin", "admin"].includes(papel2) || papel2.startsWith("diretor") || papel2.startsWith("gerente") };
+  };
+  const exigir = async (req, res) => {
+    const q = await quemE(req);
+    if (!q) {
+      res.status(401).json({ error: "Sem usu\xE1rio" });
+      return null;
+    }
+    if (!q.pode) {
+      res.status(403).json({ error: "S\xF3 heads, diretores e admins organizam o cat\xE1logo" });
+      return null;
+    }
+    return q;
+  };
+  const log = (c, acao, de, para, n2, autor) => c.query(
+    `INSERT INTO catalogo_acoes_log (acao, de, para, produtos_afetados, autor) VALUES ($1, $2, $3, $4, $5)`,
+    [acao, de, para, n2, autor]
+  );
+  app.get("/api/catalogo-acoes", async (req, res) => {
+    try {
+      const q = await quemE(req);
+      const usos = (await pool.query(
+        `SELECT LOWER(TRIM(name)) AS k, MIN(TRIM(name)) AS nome,
+                COUNT(*) FILTER (WHERE COALESCE(status, '') <> 'Inativo')::int AS ativos, COUNT(*)::int AS total
+           FROM products WHERE COALESCE(TRIM(name), '') <> '' GROUP BY 1`
+      )).rows;
+      const porChave = new Map(usos.map((u) => [u.k, u]));
+      const pastas = (await pool.query(`SELECT id, name, order_index FROM product_catalog_folders ORDER BY order_index, name`)).rows;
+      const acoes = (await pool.query(`SELECT id, name, folder_id FROM product_catalog ORDER BY name`)).rows.map((a) => ({ ...a, ativos: porChave.get(chave(a.name))?.ativos || 0, total: porChave.get(chave(a.name))?.total || 0 }));
+      const noCatalogo = new Set(acoes.map((a) => chave(a.name)));
+      const orfaos = usos.filter((u) => !noCatalogo.has(u.k)).map((u) => ({ nome: u.nome, ativos: u.ativos, total: u.total })).sort((a, b) => b.ativos - a.ativos || a.nome.localeCompare(b.nome));
+      res.json({
+        pode_editar: !!q?.pode,
+        nichos: pastas.map((p) => ({ ...p, acoes: acoes.filter((a) => a.folder_id === p.id) })),
+        sem_nicho: acoes.filter((a) => a.folder_id == null),
+        fora_do_catalogo: orfaos
+      });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar o cat\xE1logo" });
+    }
+  });
+  app.post("/api/catalogo-acoes/nichos", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    try {
+      const nome = String(req.body?.name || "").trim();
+      if (!nome) return res.status(400).json({ error: "D\xEA um nome ao nicho" });
+      const existe = (await pool.query(`SELECT id FROM product_catalog_folders WHERE LOWER(TRIM(name)) = $1`, [chave(nome)])).rows[0];
+      if (existe) return res.status(409).json({ error: "J\xE1 existe um nicho com esse nome" });
+      const r = (await pool.query(
+        `INSERT INTO product_catalog_folders (name, color, order_index)
+         VALUES ($1, '#7c3aed', (SELECT COALESCE(MAX(order_index), -1) + 1 FROM product_catalog_folders))
+         RETURNING id, name, order_index`,
+        [nome]
+      )).rows[0];
+      await log(pool, "nicho-criado", null, nome, 0, q.email);
+      res.json(r);
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao criar o nicho" });
+    }
+  });
+  app.patch("/api/catalogo-acoes/nichos/:id", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    try {
+      const nome = String(req.body?.name || "").trim();
+      if (!nome) return res.status(400).json({ error: "O nome n\xE3o pode ficar vazio" });
+      const antes = (await pool.query(`SELECT name FROM product_catalog_folders WHERE id = $1`, [Number(req.params.id)])).rows[0];
+      if (!antes) return res.status(404).json({ error: "Nicho n\xE3o encontrado" });
+      const outro = (await pool.query(
+        `SELECT id FROM product_catalog_folders WHERE LOWER(TRIM(name)) = $1 AND id <> $2`,
+        [chave(nome), Number(req.params.id)]
+      )).rows[0];
+      if (outro) return res.status(409).json({ error: "J\xE1 existe outro nicho com esse nome" });
+      await pool.query(`UPDATE product_catalog_folders SET name = $1 WHERE id = $2`, [nome, Number(req.params.id)]);
+      await log(pool, "nicho-renomeado", antes.name, nome, 0, q.email);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao renomear" });
+    }
+  });
+  app.delete("/api/catalogo-acoes/nichos/:id", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    try {
+      const antes = (await pool.query(`SELECT name FROM product_catalog_folders WHERE id = $1`, [Number(req.params.id)])).rows[0];
+      if (!antes) return res.status(404).json({ error: "Nicho n\xE3o encontrado" });
+      await pool.query(`UPDATE product_catalog SET folder_id = NULL WHERE folder_id = $1`, [Number(req.params.id)]);
+      await pool.query(`DELETE FROM product_catalog_folders WHERE id = $1`, [Number(req.params.id)]);
+      await log(pool, "nicho-apagado", antes.name, null, 0, q.email);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao apagar o nicho" });
+    }
+  });
+  app.post("/api/catalogo-acoes/nichos/ordem", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number).filter(Number.isFinite) : [];
+    if (!ids.length) return res.status(400).json({ error: "Lista vazia" });
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      for (let i = 0; i < ids.length; i++) await c.query(`UPDATE product_catalog_folders SET order_index = $1 WHERE id = $2`, [i, ids[i]]);
+      await c.query("COMMIT");
+      res.json({ ok: true });
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {
+      });
+      res.status(500).json({ error: e?.message || "Erro ao reordenar" });
+    } finally {
+      c.release();
+    }
+  });
+  app.post("/api/catalogo-acoes", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    try {
+      const nome = String(req.body?.name || "").trim();
+      const pasta = req.body?.folder_id == null || req.body.folder_id === "" ? null : Number(req.body.folder_id);
+      if (!nome) return res.status(400).json({ error: "D\xEA um nome \xE0 a\xE7\xE3o" });
+      const existe = (await pool.query(`SELECT id FROM product_catalog WHERE LOWER(TRIM(name)) = $1`, [chave(nome)])).rows[0];
+      if (existe) return res.status(409).json({ error: "Essa a\xE7\xE3o j\xE1 est\xE1 no cat\xE1logo", id: existe.id });
+      const r = (await pool.query(
+        `INSERT INTO product_catalog (name, icon, folder_id) VALUES ($1, 'Layout', $2) RETURNING id, name, folder_id`,
+        [nome, pasta]
+      )).rows[0];
+      await log(pool, "acao-criada", null, nome, 0, q.email);
+      res.json(r);
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao criar a a\xE7\xE3o" });
+    }
+  });
+  app.patch("/api/catalogo-acoes/:id", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    const id = Number(req.params.id);
+    const c = await pool.connect();
+    try {
+      const antes = (await c.query(`SELECT id, name, folder_id FROM product_catalog WHERE id = $1`, [id])).rows[0];
+      if (!antes) return res.status(404).json({ error: "A\xE7\xE3o n\xE3o encontrada" });
+      await c.query("BEGIN");
+      let afetados = 0;
+      if ("folder_id" in (req.body || {})) {
+        const pasta = req.body.folder_id == null || req.body.folder_id === "" ? null : Number(req.body.folder_id);
+        if (pasta !== antes.folder_id) {
+          await c.query(`UPDATE product_catalog SET folder_id = $1 WHERE id = $2`, [pasta, id]);
+          const nomePasta = pasta == null ? "Sem nicho" : (await c.query(`SELECT name FROM product_catalog_folders WHERE id = $1`, [pasta])).rows[0]?.name || String(pasta);
+          await log(c, "acao-movida", antes.name, nomePasta, 0, q.email);
+        }
+      }
+      if (typeof req.body?.name === "string") {
+        const nome = req.body.name.trim();
+        if (!nome) {
+          await c.query("ROLLBACK");
+          return res.status(400).json({ error: "O nome n\xE3o pode ficar vazio" });
+        }
+        if (nome !== antes.name) {
+          const outra = (await c.query(`SELECT id, name FROM product_catalog WHERE LOWER(TRIM(name)) = $1 AND id <> $2`, [chave(nome), id])).rows[0];
+          if (outra) {
+            await c.query("ROLLBACK");
+            return res.status(409).json({ error: `J\xE1 existe a a\xE7\xE3o "${outra.name}". Use "Juntar" para unir as duas.`, juntar_com: outra.id });
+          }
+          await c.query(`UPDATE product_catalog SET name = $1 WHERE id = $2`, [nome, id]);
+          afetados = (await c.query(`UPDATE products SET name = $1 WHERE LOWER(TRIM(name)) = $2`, [nome, chave(antes.name)])).rowCount || 0;
+          await log(c, "acao-renomeada", antes.name, nome, afetados, q.email);
+        }
+      }
+      await c.query("COMMIT");
+      res.json({ ok: true, produtos_afetados: afetados });
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {
+      });
+      res.status(500).json({ error: e?.message || "Erro ao salvar a a\xE7\xE3o" });
+    } finally {
+      c.release();
+    }
+  });
+  app.post("/api/catalogo-acoes/juntar", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    const c = await pool.connect();
+    try {
+      const destino = (await c.query(`SELECT id, name FROM product_catalog WHERE id = $1`, [Number(req.body?.para)])).rows[0];
+      if (!destino) return res.status(404).json({ error: "A\xE7\xE3o de destino n\xE3o encontrada" });
+      let origemNome = null;
+      let origemId = null;
+      if (req.body?.de != null) {
+        const o = (await c.query(`SELECT id, name FROM product_catalog WHERE id = $1`, [Number(req.body.de)])).rows[0];
+        if (!o) return res.status(404).json({ error: "A\xE7\xE3o de origem n\xE3o encontrada" });
+        origemNome = o.name;
+        origemId = o.id;
+      } else if (typeof req.body?.de_nome === "string" && req.body.de_nome.trim()) {
+        origemNome = req.body.de_nome.trim();
+      }
+      if (!origemNome) return res.status(400).json({ error: "Diga qual a\xE7\xE3o juntar" });
+      if (origemId === destino.id || chave(origemNome) === chave(destino.name)) return res.status(400).json({ error: "Escolha uma a\xE7\xE3o diferente" });
+      await c.query("BEGIN");
+      const afetados = (await c.query(`UPDATE products SET name = $1 WHERE LOWER(TRIM(name)) = $2`, [destino.name, chave(origemNome)])).rowCount || 0;
+      if (origemId != null) await c.query(`DELETE FROM product_catalog WHERE id = $1`, [origemId]);
+      await log(c, "acao-juntada", origemNome, destino.name, afetados, q.email);
+      await c.query("COMMIT");
+      res.json({ ok: true, produtos_afetados: afetados });
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {
+      });
+      res.status(500).json({ error: e?.message || "Erro ao juntar" });
+    } finally {
+      c.release();
+    }
+  });
+  app.delete("/api/catalogo-acoes/:id", async (req, res) => {
+    const q = await exigir(req, res);
+    if (!q) return;
+    try {
+      const a = (await pool.query(`SELECT name FROM product_catalog WHERE id = $1`, [Number(req.params.id)])).rows[0];
+      if (!a) return res.status(404).json({ error: "A\xE7\xE3o n\xE3o encontrada" });
+      const usos = (await pool.query(`SELECT COUNT(*)::int AS n FROM products WHERE LOWER(TRIM(name)) = $1`, [chave(a.name)])).rows[0].n;
+      if (usos > 0) return res.status(409).json({ error: `${usos} produto(s) usam essa a\xE7\xE3o. Junte com outra em vez de apagar.` });
+      await pool.query(`DELETE FROM product_catalog WHERE id = $1`, [Number(req.params.id)]);
+      await log(pool, "acao-apagada", a.name, null, 0, q.email);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao apagar" });
+    }
+  });
+}
+
+// src/routes/crm-ordem-cards.ts
+async function setupCrmOrdemCardsRoutes(app, pool) {
+  await pool.query(`ALTER TABLE crm_comercial_leads ADD COLUMN IF NOT EXISTS ordem INTEGER`).catch((e) => console.error("[crm-ordem-cards] migra\xE7\xE3o:", e?.message || e));
+  app.post("/api/crm-comercial/ordem-cards", async (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String).slice(0, 2e3) : [];
+    if (!ids.length) return res.status(400).json({ error: "Lista vazia" });
+    try {
+      await pool.query(
+        `UPDATE crm_comercial_leads l SET ordem = v.pos
+           FROM (SELECT id, (ord - 1)::int AS pos FROM unnest($1::text[]) WITH ORDINALITY AS t(id, ord)) v
+          WHERE l.id::text = v.id`,
+        [ids]
+      );
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao salvar a ordem" });
+    }
+  });
+}
+
+// src/routes/funil-metas.ts
+var CHAVES = ["lead_q", "agendou", "compareceu", "fechou"];
+async function setupFunilMetasRoutes(app, pool) {
+  await pool.query(`CREATE TABLE IF NOT EXISTS funil_metas (
+      chave TEXT PRIMARY KEY, valor NUMERIC NOT NULL, atualizado_por TEXT, atualizado_em TIMESTAMPTZ NOT NULL DEFAULT NOW())`).catch((e) => console.error("[funil-metas] migra\xE7\xE3o:", e?.message || e));
+  const papel2 = async (req) => {
+    const email = String(req.user?.email || "").toLowerCase();
+    if (!email) return { email: "", pode: false };
+    const r = String((await pool.query("SELECT role FROM users WHERE LOWER(email) = $1", [email])).rows[0]?.role || "");
+    return { email, pode: ["superadmin", "admin", "gerente-comercial"].includes(r) || r.startsWith("diretor") };
+  };
+  app.get("/api/funil-metas", async (req, res) => {
+    try {
+      const q = await papel2(req);
+      const rows = (await pool.query(`SELECT chave, valor FROM funil_metas`)).rows;
+      res.json({ metas: Object.fromEntries(rows.map((r) => [r.chave, Number(r.valor)])), pode_editar: q.pode });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar as metas" });
+    }
+  });
+  app.put("/api/funil-metas", async (req, res) => {
+    const q = await papel2(req);
+    if (!q.pode) return res.status(403).json({ error: "S\xF3 a gest\xE3o comercial define as metas do funil" });
+    const chave2 = String(req.body?.chave || "");
+    if (!CHAVES.includes(chave2)) return res.status(400).json({ error: "Meta desconhecida" });
+    const bruto = req.body?.valor;
+    try {
+      if (bruto === null || bruto === "" || bruto === void 0) {
+        await pool.query(`DELETE FROM funil_metas WHERE chave = $1`, [chave2]);
+        return res.json({ ok: true, valor: null });
+      }
+      const valor = Number(String(bruto).replace(",", "."));
+      if (!Number.isFinite(valor) || valor <= 0 || valor > 1e3) return res.status(400).json({ error: "Meta entre 0 e 1000%" });
+      await pool.query(
+        `INSERT INTO funil_metas (chave, valor, atualizado_por) VALUES ($1, $2, $3)
+         ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor, atualizado_por = EXCLUDED.atualizado_por, atualizado_em = NOW()`,
+        [chave2, valor, q.email]
+      );
+      res.json({ ok: true, valor });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao salvar a meta" });
+    }
+  });
+}
+
+// src/routes/marketing-extras.ts
+var dataOk3 = (s) => typeof s === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(s);
+function setupMarketingExtrasRoutes(app, pool) {
+  const reunioes = async (de, ate) => {
+    const entrouEm = (filtro2) => pool.query(
+      `SELECT COUNT(DISTINCT h.lead_id)::int AS n FROM crm_comercial_history h
+         JOIN crm_comercial_columns c ON h.to_coluna = c.id::text
+        WHERE ${filtro2} AND h.created_at >= $1 AND h.created_at < ($2::date + 1)`,
+      [de, ate]
+    );
+    const [m, r, ns, rg] = await Promise.all([
+      pool.query(sqlReunioesMarcadas("$1", "$2"), [de, ate]),
+      pool.query(`SELECT COUNT(DISTINCT lead_id)::int AS n FROM crm_comercial_meetings WHERE meeting_date >= $1 AND meeting_date < ($2::date + 1)`, [de, ate]),
+      entrouEm(`(LOWER(c.title) LIKE '%noshow%' OR LOWER(c.title) LIKE '%no-show%' OR LOWER(c.title) LIKE '%no show%')`),
+      entrouEm(`LOWER(c.title) LIKE '%reagend%'`)
+    ]);
+    return { marcadas: Number(m.rows[0]?.marcadas) || 0, realizadas: r.rows[0].n, noshow: ns.rows[0].n, reagendadas: rg.rows[0].n };
+  };
+  app.get("/api/marketing-extras", async (req, res) => {
+    try {
+      const de = String(req.query.start || ""), ate = String(req.query.end || "");
+      if (!dataOk3(de) || !dataOk3(ate)) return res.status(400).json({ error: "Per\xEDodo inv\xE1lido" });
+      const dias = Math.round((Date.parse(ate) - Date.parse(de)) / 864e5) + 1;
+      const fimAnt = new Date(Date.parse(de) - 864e5).toISOString().slice(0, 10);
+      const iniAnt = new Date(Date.parse(de) - dias * 864e5).toISOString().slice(0, 10);
+      const [atual, anterior, perdas, origens] = await Promise.all([
+        reunioes(de, ate),
+        reunioes(iniAnt, fimAnt),
+        pool.query(
+          `SELECT COALESCE(r.name, 'Sem motivo') AS motivo, COUNT(*)::int AS total
+             FROM crm_comercial_leads l LEFT JOIN crm_comercial_loss_reasons r ON r.id = l.loss_reason_id
+            WHERE l.is_lost AND NOT ${sqlPassouReuniao("l")} AND l.updated_at >= $1 AND l.updated_at < ($2::date + 1)
+            GROUP BY 1 ORDER BY 2 DESC`,
+          [de, ate]
+        ),
+        pool.query(
+          `SELECT COALESCE(NULLIF(TRIM(origem), ''), 'Sem origem') AS origem, COUNT(*)::int AS total
+             FROM crm_comercial_leads
+            WHERE created_at >= $1 AND created_at < ($2::date + 1) AND ${sqlLeadConta()}
+            GROUP BY 1 ORDER BY 2 DESC`,
+          [de, ate]
+        )
+      ]);
+      res.json({ atual, anterior, periodo_anterior: { de: iniAnt, ate: fimAnt }, perdas: perdas.rows, origens: origens.rows });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar" });
+    }
+  });
+}
+
+// src/routes/claude-conector.ts
+import crypto from "crypto";
+var hash = (chave2) => crypto.createHash("sha256").update(chave2.trim()).digest("hex");
+var dataOk4 = (s) => typeof s === "string" && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(s);
+var hojeSP2 = () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo" }).format(/* @__PURE__ */ new Date());
+var menosDias = (iso, d) => new Date(Date.parse(iso + "T12:00:00Z") - d * 864e5).toISOString().slice(0, 10);
+var limitar2 = (v, min, max, padrao) => {
+  const x = Number(v);
+  return Number.isFinite(x) ? Math.min(max, Math.max(min, Math.round(x))) : padrao;
+};
+var dinheiro = (v) => parseFloat(String(v ?? "").replace(/[^0-9,]/g, "").replace(",", ".")) || 0;
+var FERRAMENTAS_PROJETO = [
+  {
+    def: {
+      name: "ver_projeto",
+      description: "Ficha do projeto (cliente em gest\xE3o de tr\xE1fego): status, resultado atual, verba mensal, respons\xE1vel, squad, desde quando \xE9 cliente, os produtos/campanhas (nome, status, verba, resultado, plataforma, gargalo) e as contas de an\xFAncio ligadas. Comece por aqui.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false }
+    },
+    run: async (pool, projeto) => {
+      const p = (await pool.query(
+        `SELECT id, partner AS cliente, status, project_result AS resultado, investment AS verba_mensal, responsible AS responsavel,
+                squad, "group" AS grupo, to_char(created_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS cliente_desde
+           FROM projects WHERE id = $1`,
+        [projeto]
+      )).rows[0];
+      if (!p) return { erro: "Projeto n\xE3o encontrado" };
+      const produtos = (await pool.query(
+        `SELECT name AS produto, status, budget AS verba, project_result AS resultado, platform AS plataforma,
+                bottleneck AS gargalo, delivery AS veiculacao, ai_service AS ia
+           FROM products WHERE project_id = $1 ORDER BY (status = 'Inativo'), name`,
+        [projeto]
+      )).rows;
+      const contas = (await pool.query(
+        `SELECT platform AS plataforma, account_name AS conta, account_id, status,
+                to_char(last_synced_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD HH24:MI') AS ultima_sincronizacao
+           FROM project_tokens WHERE project_id = $1 AND account_id IS NOT NULL`,
+        [projeto]
+      )).rows;
+      return { ...p, produtos, contas_de_anuncio: contas };
+    }
+  },
+  {
+    def: {
+      name: "historico_projeto",
+      description: "O que aconteceu no projeto: reuni\xF5es com o cliente (data, participantes, pr\xF3ximas a\xE7\xF5es/acordos), coment\xE1rios do time e otimiza\xE7\xF5es feitas nas campanhas, do mais recente para o mais antigo.",
+      inputSchema: { type: "object", properties: { dias: { type: "integer", description: "Janela em dias (padr\xE3o 90, m\xE1x. 730)" } }, additionalProperties: false }
+    },
+    run: async (pool, projeto, a) => {
+      const dias = limitar2(a?.dias, 1, 730, 90);
+      const corta = (t, n2 = 3e3) => {
+        const s = String(t ?? "").replace(/<[^>]+>/g, " ").replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&").replace(/&nbsp;/g, " ").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
+        return s.length > n2 ? s.slice(0, n2) + "\u2026" : s;
+      };
+      const reunioes = (await pool.query(
+        `SELECT to_char(date, 'YYYY-MM-DD') AS dia, title AS titulo, attendees AS participantes, actions AS acoes
+           FROM meetings WHERE project_id = $1 AND date >= NOW() - ($2 || ' days')::interval ORDER BY date DESC LIMIT 40`,
+        [projeto, dias]
+      )).rows.map((r) => ({ ...r, acoes: corta(r.acoes) }));
+      const comentarios = (await pool.query(
+        `SELECT to_char(created_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD HH24:MI') AS quando, author AS autor, text AS texto, is_internal AS interno
+           FROM project_comments WHERE project_id = $1 AND created_at >= NOW() - ($2 || ' days')::interval ORDER BY created_at DESC LIMIT 60`,
+        [projeto, dias]
+      )).rows.map((r) => ({ ...r, texto: corta(r.texto, 1500) }));
+      const otimizacoes = (await pool.query(
+        `SELECT to_char(o.created_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS dia, p.name AS produto, o.author AS autor, o.type AS tipo,
+                COALESCE(NULLIF(o.optimization, ''), o.message) AS texto
+           FROM optimizations o JOIN products p ON p.id::text = o.product_id
+          WHERE p.project_id = $1 AND o.created_at >= NOW() - ($2 || ' days')::interval
+          ORDER BY o.created_at DESC LIMIT 80`,
+        [projeto, dias]
+      )).rows.map((r) => ({ ...r, texto: corta(r.texto, 1e3) }));
+      return { janela_dias: dias, reunioes, comentarios, otimizacoes };
+    }
+  },
+  {
+    def: {
+      name: "resultados_anuncios",
+      description: "Desempenho das contas de an\xFAncio do cliente na Meta (dados sincronizados): gasto, impress\xF5es, cliques, CTR, leads, mensagens e custo por lead, por dia ou por campanha.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          de: { type: "string", description: "AAAA-MM-DD (padr\xE3o: 30 dias atr\xE1s)" },
+          ate: { type: "string", description: "AAAA-MM-DD (padr\xE3o: hoje)" },
+          agrupar: { type: "string", enum: ["dia", "campanha", "total"], description: "padr\xE3o: total + por campanha" }
+        },
+        additionalProperties: false
+      }
+    },
+    run: async (pool, projeto, a) => {
+      const ate = dataOk4(a?.ate) ? a.ate : hojeSP2();
+      const de = dataOk4(a?.de) ? a.de : menosDias(ate, 30);
+      const contas = (await pool.query(`SELECT DISTINCT regexp_replace(account_id, '^act_', '') AS id FROM project_tokens WHERE project_id = $1 AND account_id IS NOT NULL`, [projeto])).rows.map((r) => r.id);
+      if (!contas.length) return { aviso: "O projeto n\xE3o tem conta de an\xFAncio ligada (aba Tokens do projeto)." };
+      const soma = `SUM(spend)::float AS gasto, SUM(impressions)::int AS impressoes, SUM(clicks)::int AS cliques,
+                    SUM(leads)::int AS leads, SUM(COALESCE(messages, 0))::int AS mensagens`;
+      const onde = `WHERE regexp_replace(account_id, '^act_', '') = ANY($1) AND date BETWEEN $2 AND $3`;
+      const enfeita = (r) => ({ ...r, gasto: Math.round(r.gasto * 100) / 100, ctr_pct: r.impressoes ? Math.round(r.cliques / r.impressoes * 1e4) / 100 : null, custo_por_lead: r.leads ? Math.round(r.gasto / r.leads * 100) / 100 : null });
+      const total = (await pool.query(`SELECT ${soma} FROM marketing.meta_insights ${onde}`, [contas, de, ate])).rows.map(enfeita)[0];
+      const saida = { periodo: { de, ate }, total };
+      if (a?.agrupar === "dia") saida.por_dia = (await pool.query(`SELECT to_char(date, 'YYYY-MM-DD') AS dia, ${soma} FROM marketing.meta_insights ${onde} GROUP BY 1 ORDER BY 1`, [contas, de, ate])).rows.map(enfeita);
+      if (a?.agrupar !== "dia") saida.por_campanha = (await pool.query(`SELECT campaign_name AS campanha, ${soma} FROM marketing.meta_insights ${onde} GROUP BY 1 ORDER BY 2 DESC NULLS LAST LIMIT 40`, [contas, de, ate])).rows.map(enfeita);
+      return saida;
+    }
+  },
+  {
+    def: {
+      name: "evolucao_resultado",
+      description: "Como o resultado do projeto (BOM, OK, RUIM, TESTANDO, PAUSADA) e a verba mudaram ao longo do tempo, pelas fotos di\xE1rias da carteira. Mostra s\xF3 os dias em que algo mudou.",
+      inputSchema: { type: "object", properties: { dias: { type: "integer", description: "Janela em dias (padr\xE3o 180)" } }, additionalProperties: false }
+    },
+    run: async (pool, projeto, a) => {
+      const dias = limitar2(a?.dias, 7, 730, 180);
+      const fotos = (await pool.query(
+        `SELECT to_char(snapshot_date, 'YYYY-MM-DD') AS dia, project_result AS resultado, investment AS verba
+           FROM project_result_snapshots WHERE project_id = $1 AND snapshot_date >= CURRENT_DATE - $2::int ORDER BY snapshot_date`,
+        [projeto, dias]
+      )).rows;
+      const mudancas = [];
+      for (const f of fotos) {
+        const u = mudancas[mudancas.length - 1];
+        if (!u || u.resultado !== f.resultado || dinheiro(u.verba) !== dinheiro(f.verba)) mudancas.push(f);
+      }
+      return { janela_dias: dias, fotos: fotos.length, mudancas };
+    }
+  },
+  {
+    def: {
+      name: "nps_e_risco",
+      description: "Respostas da pesquisa de satisfa\xE7\xE3o do cliente (notas de 1 a 5 por quesito e coment\xE1rios) e a \xFAltima avalia\xE7\xE3o de risco de churn do projeto.",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false }
+    },
+    run: async (pool, projeto) => {
+      const nps = (await pool.query(
+        `SELECT to_char(created_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS dia, grape_satisfaction AS satisfacao_grape,
+                response_time_score AS tempo_de_resposta, project_result_score AS resultado, paid_traffic_score AS trafego_pago,
+                operations_manager_score AS gestor, improvements AS melhorias, other_services AS outros_servicos
+           FROM nps_responses WHERE project_id = $1 ORDER BY created_at DESC LIMIT 20`,
+        [projeto]
+      )).rows;
+      const risco = (await pool.query(
+        `SELECT to_char(snapshot_date, 'YYYY-MM-DD') AS dia, checked_count AS sinais_de_risco_marcados
+           FROM churn_risk_snapshots WHERE project_id = $1 ORDER BY snapshot_date DESC LIMIT 12`,
+        [projeto]
+      )).rows;
+      return { nps, risco_de_churn: risco };
+    }
+  }
+];
+var RESULTADOS3 = ["RESULTADO BOM", "RESULTADO OK", "RESULTADO RUIM", "TESTANDO", "CAMPANHA PAUSADA", "AGUARDANDO CRIATIVOS"];
+var STATUS_PRODUTO = ["Rodando", "Pausado", "Inativo", "Falta de saldo"];
+var VEICULACOES = ["Full Time", "Seg a Sex", "Somente Hor\xE1rio Comercial"];
+var PAGAMENTOS = ["Autom\xE1tico", "Cart\xE3o", "Manual"];
+var semAcento = (t) => String(t || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().trim();
+var escolhe = (valor, lista, extra = () => null) => {
+  if (valor == null || valor === "") return null;
+  const v = semAcento(valor);
+  return lista.find((x) => semAcento(x) === v) || lista.find((x) => semAcento(x).endsWith(" " + v)) || extra(v);
+};
+var agoraSP = () => {
+  const d = /* @__PURE__ */ new Date();
+  const f = (o) => new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", ...o }).format(d);
+  return { data: f({ day: "2-digit", month: "2-digit", year: "numeric" }), hora: f({ hour: "2-digit", minute: "2-digit" }) };
+};
+var idCurto = () => Math.random().toString(36).slice(2, 11);
+var esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+var textoParaHtml = (texto) => {
+  const linha = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  const out = [];
+  let lista = [];
+  const fechaLista = () => {
+    if (lista.length) {
+      out.push(`<ul>${lista.map((i) => `<li>${linha(i)}</li>`).join("")}</ul>`);
+      lista = [];
+    }
+  };
+  for (const bruto of String(texto || "").split(/\r?\n/)) {
+    const t = bruto.trim();
+    if (/^[-•*]\s+/.test(t)) {
+      lista.push(t.replace(/^[-•*]\s+/, ""));
+      continue;
+    }
+    fechaLista();
+    if (t) out.push(`<p>${linha(t)}</p>`);
+  }
+  fechaLista();
+  return out.join("");
+};
+var brl3 = (n2) => n2.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }).replace(/ /g, " ");
+async function acharProduto(pool, projeto, ref) {
+  const prods = (await pool.query(`SELECT id, name, status, project_result, budget, delivery, payment_method FROM products WHERE project_id = $1`, [projeto])).rows;
+  const r = String(ref || "").trim();
+  let achados = prods.filter((p) => p.id === r);
+  if (!achados.length) achados = prods.filter((p) => semAcento(p.name) === semAcento(r));
+  if (achados.length > 1) achados = achados.filter((p) => p.status !== "Inativo").length === 1 ? achados.filter((p) => p.status !== "Inativo") : achados;
+  if (achados.length === 1) return achados[0];
+  const lista = prods.map((p) => `${p.name} (id ${p.id}, ${p.status})`).join("; ");
+  throw new Error(achados.length > 1 ? `H\xE1 mais de um produto "${r}". Use o id: ${lista}` : `Produto "${r}" n\xE3o encontrado. Produtos do projeto: ${lista}`);
+}
+var FERRAMENTAS_ESCRITA = [
+  {
+    def: {
+      name: "registrar_reuniao",
+      description: "Registra uma reuni\xE3o na aba Reuni\xF5es do projeto (data, participantes, pr\xF3ximas a\xE7\xF5es/acordos). Antes de chamar, mostre \xE0 pessoa o texto que vai gravar e espere ela confirmar.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["titulo", "data", "acoes"],
+        properties: {
+          titulo: { type: "string", description: "Ex.: Alinhamento" },
+          data: { type: "string", description: "AAAA-MM-DD" },
+          participantes: { type: "string", description: "Nomes separados por v\xEDrgula" },
+          acoes: { type: "string", description: 'Resumo, pr\xF3ximas a\xE7\xF5es e acordos. Use linhas com "- " para listas e **negrito** para subt\xEDtulos.' }
+        }
+      }
+    },
+    run: async (pool, k, a) => {
+      if (!dataOk4(a?.data)) throw new Error("Data no formato AAAA-MM-DD");
+      if (!String(a?.titulo || "").trim() || !String(a?.acoes || "").trim()) throw new Error("T\xEDtulo e a\xE7\xF5es s\xE3o obrigat\xF3rios");
+      const id = idCurto();
+      const html = textoParaHtml(a.acoes) + `<p><em>Registrado pelo ${esc(k.autor)}.</em></p>`;
+      await pool.query(
+        `INSERT INTO meetings (id, project_id, title, date, attendees, actions) VALUES ($1, $2, $3, $4::date + interval '3 hours', $5, $6)`,
+        [id, k.projeto, String(a.titulo).trim().slice(0, 200), a.data, String(a.participantes || "").trim().slice(0, 300), html]
+      );
+      return { resposta: { ok: true, reuniao_id: id }, criou: { tabela: "meetings", id } };
+    }
+  },
+  {
+    def: {
+      name: "comentar",
+      description: "Escreve um coment\xE1rio na aba Coment\xE1rios do projeto. Mostre o texto \xE0 pessoa e espere ela confirmar antes de chamar.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["texto"],
+        properties: { texto: { type: "string" }, interno: { type: "boolean", description: "true = s\xF3 o time v\xEA (padr\xE3o false)" } }
+      }
+    },
+    run: async (pool, k, a) => {
+      const texto = String(a?.texto || "").trim();
+      if (!texto) throw new Error("Escreva o coment\xE1rio");
+      const r = (await pool.query(
+        `INSERT INTO project_comments (project_id, author, author_photo, text, is_internal, images) VALUES ($1, $2, NULL, $3, $4, '[]') RETURNING id`,
+        [k.projeto, k.autor, texto.slice(0, 5e3), !!a?.interno]
+      )).rows[0];
+      return { resposta: { ok: true, comentario_id: r.id }, criou: { tabela: "project_comments", id: r.id } };
+    }
+  },
+  {
+    def: {
+      name: "anotar_otimizacao",
+      description: "Anota uma otimiza\xE7\xE3o no Hist\xF3rico de otimiza\xE7\xF5es de um produto (campanha) do projeto. Mostre o texto e espere a confirma\xE7\xE3o antes de chamar.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["produto", "texto"],
+        properties: { produto: { type: "string", description: "Nome ou id do produto (veja ver_projeto)" }, texto: { type: "string" } }
+      }
+    },
+    run: async (pool, k, a) => {
+      const texto = String(a?.texto || "").trim();
+      if (!texto) throw new Error("Escreva a otimiza\xE7\xE3o");
+      const prod = await acharProduto(pool, k.projeto, a?.produto);
+      const { data, hora } = agoraSP();
+      const id = idCurto();
+      await pool.query(
+        `INSERT INTO optimizations (id, product_id, author, author_photo, role, date, time, message, is_internal, images, optimization)
+         VALUES ($1, $2, $3, NULL, 'claude', $4, $5, $6, false, '{}', 'Otimiza\xE7\xE3o')`,
+        [id, prod.id, k.autor, data, hora, texto.slice(0, 5e3)]
+      );
+      return { resposta: { ok: true, produto: prod.name, otimizacao_id: id }, criou: { tabela: "optimizations", id } };
+    }
+  },
+  {
+    def: {
+      name: "mudar_produto",
+      description: `Muda um produto (campanha) do projeto: resultado (${RESULTADOS3.join(", ")}), status da campanha (${STATUS_PRODUTO.join(", ")}), verba/investimento mensal em reais, veicula\xE7\xE3o (${VEICULACOES.join(", ")}) e pagamento (${PAGAMENTOS.join(", ")}). Grava no hist\xF3rico do produto como a tela faz. Diga \xE0 pessoa o que vai mudar (de \u2192 para) e espere a confirma\xE7\xE3o antes de chamar.`,
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["produto"],
+        properties: {
+          produto: { type: "string", description: "Nome ou id do produto" },
+          resultado: { type: "string" },
+          status: { type: "string" },
+          verba: { type: "number", description: "Reais por m\xEAs, ex.: 1800" },
+          veiculacao: { type: "string" },
+          pagamento: { type: "string" }
+        }
+      }
+    },
+    run: async (pool, k, a) => {
+      const prod = await acharProduto(pool, k.projeto, a?.produto);
+      const novo = {};
+      const rotulo = { project_result: "Resultado do produto", status: "Status da Campanha", budget: "Investimento", delivery: "Veicula\xE7\xE3o", payment_method: "Pagamento" };
+      if (a?.resultado != null) {
+        const v = escolhe(a.resultado, RESULTADOS3, (x) => ["bom", "ok", "ruim"].includes(x) ? `RESULTADO ${x.toUpperCase()}` : null);
+        if (!v) throw new Error(`Resultado inv\xE1lido. Use: ${RESULTADOS3.join(", ")}`);
+        novo.project_result = v;
+      }
+      if (a?.status != null) {
+        const v = escolhe(a.status, STATUS_PRODUTO);
+        if (!v) throw new Error(`Status inv\xE1lido. Use: ${STATUS_PRODUTO.join(", ")}`);
+        novo.status = v;
+      }
+      if (a?.veiculacao != null) {
+        const v = escolhe(a.veiculacao, VEICULACOES);
+        if (!v) throw new Error(`Veicula\xE7\xE3o inv\xE1lida. Use: ${VEICULACOES.join(", ")}`);
+        novo.delivery = v;
+      }
+      if (a?.pagamento != null) {
+        const v = escolhe(a.pagamento, PAGAMENTOS);
+        if (!v) throw new Error(`Pagamento inv\xE1lido. Use: ${PAGAMENTOS.join(", ")}`);
+        novo.payment_method = v;
+      }
+      if (a?.verba != null) {
+        const n2 = Number(a.verba);
+        if (!Number.isFinite(n2) || n2 < 0 || n2 > 1e6) throw new Error("Verba inv\xE1lida");
+        novo.budget = brl3(n2);
+      }
+      const mudou = Object.keys(novo).filter((c2) => String(prod[c2] ?? "") !== novo[c2]);
+      if (!mudou.length) return { resposta: { ok: true, nada_mudou: true, produto: prod.name } };
+      const antesProj = (await pool.query(`SELECT status FROM projects WHERE id = $1`, [k.projeto])).rows[0];
+      const c = await pool.connect();
+      const notas = [];
+      try {
+        await c.query("BEGIN");
+        await c.query(`UPDATE products SET ${mudou.map((f, i) => `${f} = $${i + 2}`).join(", ")} WHERE id = $1`, [prod.id, ...mudou.map((f) => novo[f])]);
+        const { data, hora } = agoraSP();
+        for (const f of mudou) {
+          const id = idCurto();
+          notas.push(id);
+          await c.query(
+            `INSERT INTO optimizations (id, product_id, author, author_photo, role, date, time, message, is_internal, images, status)
+             VALUES ($1, $2, $3, NULL, 'claude', $4, $5, $6, false, '{}', 'Mudan\xE7a de Status')`,
+            [id, prod.id, k.autor, data, hora, `${rotulo[f]} alterado: de "${prod[f] || "-"}" para "${novo[f]}"`]
+          );
+        }
+        if (mudou.includes("status")) {
+          const r = (await c.query(`SELECT bool_or(status IS NOT NULL AND status NOT IN ('Rodando', 'Inativo')) AS travado FROM products WHERE project_id = $1`, [k.projeto])).rows[0];
+          await c.query(`UPDATE projects SET status = $2 WHERE id = $1`, [k.projeto, r.travado ? "Gargalo" : "Rodando"]);
+        }
+        await c.query("COMMIT");
+      } catch (e) {
+        await c.query("ROLLBACK").catch(() => {
+        });
+        throw e;
+      } finally {
+        c.release();
+      }
+      const antes = { produto_id: prod.id, campos: Object.fromEntries(mudou.map((f) => [f, prod[f]])), projeto_status: antesProj?.status };
+      return {
+        resposta: { ok: true, produto: prod.name, mudou: Object.fromEntries(mudou.map((f) => [rotulo[f], { de: prod[f] || "-", para: novo[f] }])) },
+        antes,
+        criou: { tabela: "optimizations", ids: notas }
+      };
+    }
+  },
+  {
+    def: {
+      name: "mudar_resultado_projeto",
+      description: `Muda o resultado do PROJETO (o do topo do popup, independente do resultado de cada produto): ${RESULTADOS3.join(", ")}. Diga de \u2192 para e espere a confirma\xE7\xE3o antes de chamar.`,
+      inputSchema: { type: "object", additionalProperties: false, required: ["resultado"], properties: { resultado: { type: "string" } } }
+    },
+    run: async (pool, k, a) => {
+      const v = escolhe(a?.resultado, RESULTADOS3, (x) => ["bom", "ok", "ruim"].includes(x) ? `RESULTADO ${x.toUpperCase()}` : null);
+      if (!v) throw new Error(`Resultado inv\xE1lido. Use: ${RESULTADOS3.join(", ")}`);
+      const antes = (await pool.query(`SELECT project_result FROM projects WHERE id = $1`, [k.projeto])).rows[0];
+      if (antes?.project_result === v) return { resposta: { ok: true, nada_mudou: true } };
+      await pool.query(`UPDATE projects SET project_result = $2 WHERE id = $1`, [k.projeto, v]);
+      return { resposta: { ok: true, de: antes?.project_result || "-", para: v }, antes: { project_result: antes?.project_result ?? null } };
+    }
+  }
+];
+var INSTRUCOES_PROJETO = `Voc\xEA est\xE1 ligado ao GrapeHub, o sistema interno da Grape M\xEDdia (ag\xEAncia de tr\xE1fego pago para escrit\xF3rios de advocacia), com acesso a UM projeto (cliente).
+Comece por ver_projeto. Datas em AAAA-MM-DD, hor\xE1rio de Bras\xEDlia. Valores em reais.
+Esta chave s\xF3 l\xEA: n\xE3o altera nada no GrapeHub.`;
+var INSTRUCOES_ANOTA = `Esta chave tamb\xE9m ANOTA: registrar_reuniao, comentar, anotar_otimizacao, mudar_produto e mudar_resultado_projeto.
+Regra: antes de qualquer uma delas, mostre \xE0 pessoa exatamente o que vai gravar ou mudar (de \u2192 para) e s\xF3 chame depois que ela confirmar.
+Tudo fica no hist\xF3rico do projeto como "Claude (via \u2026)" e pode ser desfeito na aba Integra\xE7\xF5es do projeto. Voc\xEA n\xE3o apaga nada.`;
+var INSTRUCOES_SISTEMA = `Voc\xEA est\xE1 ligado ao GrapeHub, o sistema interno da Grape M\xEDdia (ag\xEAncia de tr\xE1fego pago para escrit\xF3rios de advocacia).
+Use ver_tabelas para descobrir as tabelas e colunas e consultar_banco para rodar SELECTs (s\xF3 leitura; senhas e tokens s\xE3o bloqueados).
+Leia o "sobre" de cada tabela antes de calcular: h\xE1 regras da casa (ex.: compet\xEAncia de cart\xE3o por billing_month, leads descartados).
+Esta chave s\xF3 l\xEA: n\xE3o altera nada no GrapeHub.`;
+async function setupClaudeConectorRoutes(app, pool) {
+  try {
+    await pool.query(`CREATE TABLE IF NOT EXISTS claude_chaves (
+      id TEXT PRIMARY KEY, nome TEXT NOT NULL DEFAULT 'Claude', chave_hash TEXT NOT NULL UNIQUE, final TEXT NOT NULL DEFAULT '',
+      escopo TEXT NOT NULL DEFAULT 'projeto', project_id TEXT, criado_por TEXT,
+      criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW(), usado_em TIMESTAMPTZ, revogada_em TIMESTAMPTZ, revogada_por TEXT)`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS claude_registro (
+      id SERIAL PRIMARY KEY, chave_id TEXT NOT NULL, project_id TEXT, ferramenta TEXT NOT NULL,
+      argumentos JSONB, erro TEXT, criado_em TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS claude_registro_em ON claude_registro (criado_em DESC)`);
+    await pool.query(`ALTER TABLE claude_chaves ADD COLUMN IF NOT EXISTS pode_anotar BOOLEAN NOT NULL DEFAULT FALSE`);
+    await pool.query(`ALTER TABLE claude_registro ADD COLUMN IF NOT EXISTS antes JSONB, ADD COLUMN IF NOT EXISTS criou JSONB,
+      ADD COLUMN IF NOT EXISTS desfeito_em TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS desfeito_por TEXT`);
+  } catch (e) {
+    console.error("[claude-conector] migra\xE7\xE3o:", e?.message || e);
+  }
+  const papelDe = async (email) => String((await pool.query("SELECT role FROM users WHERE LOWER(email) = $1", [email.toLowerCase()])).rows[0]?.role || "");
+  const quemE = async (req) => {
+    const email = String(req.user?.email || "").toLowerCase();
+    if (!email || req.user?.clientAuth) return null;
+    const papel2 = await papelDe(email);
+    return {
+      email,
+      papel: papel2,
+      geraProjeto: ["superadmin", "admin"].includes(papel2) || papel2.startsWith("diretor") || papel2.startsWith("gerente"),
+      geraSistema: papel2 === "superadmin"
+    };
+  };
+  app.get("/api/integracoes/claude", async (req, res) => {
+    const q = await quemE(req);
+    if (!q?.geraProjeto) return res.status(403).json({ error: "Sem acesso \xE0s integra\xE7\xF5es" });
+    try {
+      const chaves = (await pool.query(
+        `SELECT k.id, k.nome, k.final, k.escopo, k.project_id, p.partner AS projeto, k.criado_por, u.name AS criado_por_nome,
+                k.criado_em, k.usado_em, k.revogada_em, k.pode_anotar
+           FROM claude_chaves k LEFT JOIN projects p ON p.id = k.project_id LEFT JOIN users u ON LOWER(u.email) = k.criado_por
+          WHERE k.escopo = 'projeto' OR $1
+          ORDER BY k.revogada_em IS NOT NULL, k.criado_em DESC`,
+        [q.geraSistema]
+      )).rows;
+      const registro = (await pool.query(
+        `SELECT r.id, r.ferramenta, r.argumentos, r.erro, r.criado_em, k.nome AS chave, k.escopo, p.partner AS projeto,
+                (r.criou IS NOT NULL OR r.antes IS NOT NULL) AS alterou, r.desfeito_em
+           FROM claude_registro r JOIN claude_chaves k ON k.id = r.chave_id LEFT JOIN projects p ON p.id = r.project_id
+          WHERE k.escopo = 'projeto' OR $1
+          ORDER BY r.criado_em DESC LIMIT 100`,
+        [q.geraSistema]
+      )).rows;
+      const projetos = (await pool.query(
+        `SELECT p.id, p.partner, COALESCE(mp.label, '') AS pagina FROM projects p LEFT JOIN menu_pages mp ON mp.id = p.page_id
+          ORDER BY p.partner`
+      )).rows;
+      res.json({ chaves, registro, projetos, pode_sistema: q.geraSistema });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar" });
+    }
+  });
+  app.get("/api/integracoes/claude/projeto/:id", async (req, res) => {
+    const q = await quemE(req);
+    if (!q) return res.status(401).json({ error: "Sem usu\xE1rio" });
+    try {
+      const chaves = (await pool.query(
+        `SELECT k.id, k.nome, k.final, k.escopo, k.project_id, k.criado_por, u.name AS criado_por_nome, k.criado_em, k.usado_em, k.revogada_em, k.pode_anotar
+           FROM claude_chaves k LEFT JOIN users u ON LOWER(u.email) = k.criado_por
+          WHERE k.escopo = 'projeto' AND k.project_id = $1 AND k.revogada_em IS NULL ORDER BY k.criado_em DESC`,
+        [req.params.id]
+      )).rows;
+      const registro = (await pool.query(
+        `SELECT r.id, r.ferramenta, r.argumentos, r.erro, r.criado_em, k.nome AS chave,
+                (r.criou IS NOT NULL OR r.antes IS NOT NULL) AS alterou, r.desfeito_em
+           FROM claude_registro r JOIN claude_chaves k ON k.id = r.chave_id
+          WHERE r.project_id = $1 AND k.escopo = 'projeto' ORDER BY r.criado_em DESC LIMIT 30`,
+        [req.params.id]
+      )).rows;
+      res.json({ chaves, registro, pode_gerar: q.geraProjeto });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao carregar" });
+    }
+  });
+  app.post("/api/integracoes/claude/chaves", async (req, res) => {
+    const q = await quemE(req);
+    if (!q?.geraProjeto) return res.status(403).json({ error: "Sem acesso \xE0s integra\xE7\xF5es" });
+    try {
+      const escopo = req.body?.escopo === "sistema" ? "sistema" : "projeto";
+      if (escopo === "sistema" && !q.geraSistema) return res.status(403).json({ error: "S\xF3 o superadmin gera a chave do sistema" });
+      let projeto = null;
+      if (escopo === "projeto") {
+        projeto = String(req.body?.project_id || "");
+        const ok = (await pool.query(`SELECT 1 FROM projects WHERE id = $1`, [projeto])).rowCount;
+        if (!ok) return res.status(400).json({ error: "Escolha o projeto" });
+      }
+      const ativas = (await pool.query(`SELECT COUNT(*)::int AS n FROM claude_chaves WHERE revogada_em IS NULL`)).rows[0].n;
+      if (ativas >= 50) return res.status(400).json({ error: "Limite de 50 chaves ativas. Revogue uma antes." });
+      const nome = String(req.body?.nome || "").trim().slice(0, 60) || "Claude";
+      const podeAnotar = escopo === "projeto" && req.body?.pode_anotar === true;
+      const chave2 = "ghc_" + crypto.randomBytes(32).toString("base64url");
+      const id = crypto.randomUUID();
+      await pool.query(
+        `INSERT INTO claude_chaves (id, nome, chave_hash, final, escopo, project_id, criado_por, pode_anotar) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [id, nome, hash(chave2), chave2.slice(-4), escopo, projeto, q.email, podeAnotar]
+      );
+      res.json({ id, chave: chave2, nome, escopo, pode_anotar: podeAnotar });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao gerar a chave" });
+    }
+  });
+  app.delete("/api/integracoes/claude/chaves/:id", async (req, res) => {
+    const q = await quemE(req);
+    if (!q?.geraProjeto) return res.status(403).json({ error: "Sem acesso \xE0s integra\xE7\xF5es" });
+    try {
+      const k = (await pool.query(`SELECT escopo FROM claude_chaves WHERE id = $1`, [req.params.id])).rows[0];
+      if (!k) return res.status(404).json({ error: "Chave n\xE3o encontrada" });
+      if (k.escopo === "sistema" && !q.geraSistema) return res.status(403).json({ error: "S\xF3 o superadmin revoga a chave do sistema" });
+      await pool.query(`UPDATE claude_chaves SET revogada_em = NOW(), revogada_por = $2 WHERE id = $1 AND revogada_em IS NULL`, [req.params.id, q.email]);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao revogar" });
+    }
+  });
+  app.post("/api/integracoes/claude/registro/:id/desfazer", async (req, res) => {
+    const q = await quemE(req);
+    if (!q?.geraProjeto) return res.status(403).json({ error: "S\xF3 heads, diretores e admin desfazem" });
+    const r = (await pool.query(`SELECT * FROM claude_registro WHERE id = $1`, [Number(req.params.id)])).rows[0];
+    if (!r) return res.status(404).json({ error: "Registro n\xE3o encontrado" });
+    if (r.desfeito_em) return res.status(409).json({ error: "J\xE1 foi desfeito" });
+    if (!r.criou && !r.antes) return res.status(400).json({ error: "Essa consulta n\xE3o alterou nada" });
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      const cr = r.criou || {};
+      if (["meetings", "project_comments", "optimizations"].includes(cr.tabela)) {
+        const ids = cr.ids || (cr.id ? [String(cr.id)] : []);
+        if (ids.length) await c.query(`DELETE FROM ${cr.tabela} WHERE id::text = ANY($1)`, [ids]);
+      }
+      if (r.ferramenta === "mudar_produto" && r.antes?.produto_id) {
+        const campos = Object.keys(r.antes.campos || {}).filter((f) => ["project_result", "status", "budget", "delivery", "payment_method"].includes(f));
+        if (campos.length) await c.query(
+          `UPDATE products SET ${campos.map((f, i) => `${f} = $${i + 2}`).join(", ")} WHERE id = $1`,
+          [r.antes.produto_id, ...campos.map((f) => r.antes.campos[f])]
+        );
+        if (r.antes.projeto_status) await c.query(`UPDATE projects SET status = $2 WHERE id = $1`, [r.project_id, r.antes.projeto_status]);
+      }
+      if (r.ferramenta === "mudar_resultado_projeto" && r.antes) {
+        await c.query(`UPDATE projects SET project_result = $2 WHERE id = $1`, [r.project_id, r.antes.project_result]);
+      }
+      await c.query(`UPDATE claude_registro SET desfeito_em = NOW(), desfeito_por = $2 WHERE id = $1`, [r.id, q.email]);
+      await c.query("COMMIT");
+      res.json({ ok: true });
+    } catch (e) {
+      await c.query("ROLLBACK").catch(() => {
+      });
+      res.status(500).json({ error: e?.message || "Erro ao desfazer" });
+    } finally {
+      c.release();
+    }
+  });
+  const chaveDaRequisicao = async (req) => {
+    let chave2 = String(req.params?.chave || "");
+    if (!chave2) {
+      const a = String(req.headers.authorization || "");
+      if (/^bearer /i.test(a)) chave2 = a.slice(7).trim();
+    }
+    if (!chave2.startsWith("ghc_")) return null;
+    const k = (await pool.query(
+      `UPDATE claude_chaves SET usado_em = NOW() WHERE chave_hash = $1 AND revogada_em IS NULL
+       RETURNING id, escopo, project_id, criado_por, pode_anotar`,
+      [hash(chave2)]
+    )).rows[0];
+    if (!k) return null;
+    const papel2 = await papelDe(k.criado_por || "");
+    if (k.escopo === "sistema" && papel2 !== "superadmin") return null;
+    const anota = !!k.pode_anotar && (["superadmin", "admin"].includes(papel2) || papel2.startsWith("diretor") || papel2.startsWith("gerente"));
+    const nome = (await pool.query("SELECT name FROM users WHERE LOWER(email) = $1", [String(k.criado_por || "").toLowerCase()])).rows[0]?.name;
+    return { id: k.id, escopo: k.escopo, projeto: k.project_id, criadoPor: k.criado_por, anota, autor: `Claude (via ${nome || k.criado_por})` };
+  };
+  const ferramentasDe2 = (k) => {
+    if (k.escopo === "projeto") return [
+      ...FERRAMENTAS_PROJETO.map((f) => ({ ...f.def, annotations: { readOnlyHint: true } })),
+      ...k.anota ? FERRAMENTAS_ESCRITA.map((f) => ({ ...f.def, annotations: { readOnlyHint: false, destructiveHint: false } })) : []
+    ];
+    const F = _ferramentasGerentes;
+    return ["ver_tabelas", "consultar_banco"].map((n2) => ({ name: n2, description: F[n2].def.description, inputSchema: F[n2].def.input_schema }));
+  };
+  const chamar = async (k, nome, args) => {
+    if (k.escopo === "projeto") {
+      const w = FERRAMENTAS_ESCRITA.find((x) => x.def.name === nome);
+      if (w) {
+        if (!k.anota) throw new Error('Esta chave s\xF3 consulta. Gere uma chave "consulta e anota" na aba Integra\xE7\xF5es do projeto.');
+        return { __escrita: await w.run(pool, k, args || {}) };
+      }
+      const f = FERRAMENTAS_PROJETO.find((x) => x.def.name === nome);
+      if (!f) throw new Error(`Ferramenta desconhecida: ${nome}`);
+      return f.run(pool, k.projeto, args || {});
+    }
+    if (!["ver_tabelas", "consultar_banco"].includes(nome)) throw new Error(`Ferramenta desconhecida: ${nome}`);
+    return _ferramentasGerentes[nome].run(pool, args || {}, { gerente: "assistente", email: k.criadoPor });
+  };
+  const atender = async (k, p) => {
+    const ehNotificacao = p?.id === void 0 || p?.id === null;
+    const ok = (result) => ({ jsonrpc: "2.0", id: p.id, result });
+    const erro = (code, message) => ({ jsonrpc: "2.0", id: p?.id ?? null, error: { code, message } });
+    switch (p?.method) {
+      case "initialize": {
+        let titulo = "GrapeHub \xB7 sistema";
+        if (k.escopo === "projeto") {
+          const nome = (await pool.query(`SELECT partner FROM projects WHERE id = $1`, [k.projeto])).rows[0]?.partner;
+          titulo = `GrapeHub \xB7 ${nome || "projeto"}`;
+        }
+        return ok({
+          protocolVersion: p.params?.protocolVersion || "2025-06-18",
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: "GrapeHub", title: titulo, version: "1.0.0" },
+          instructions: k.escopo === "projeto" ? k.anota ? INSTRUCOES_PROJETO.replace("Esta chave s\xF3 l\xEA: n\xE3o altera nada no GrapeHub.", INSTRUCOES_ANOTA) : INSTRUCOES_PROJETO : INSTRUCOES_SISTEMA
+        });
+      }
+      case "ping":
+        return ok({});
+      case "tools/list":
+        return ok({ tools: ferramentasDe2(k) });
+      case "resources/list":
+        return ok({ resources: [] });
+      case "prompts/list":
+        return ok({ prompts: [] });
+      case "tools/call": {
+        const nome = String(p.params?.name || "");
+        const args = p.params?.arguments || {};
+        let texto = "", falha = null, criou = null, antes = null;
+        try {
+          let r = await chamar(k, nome, args);
+          if (r && r.__escrita) {
+            criou = r.__escrita.criou || null;
+            antes = r.__escrita.antes || null;
+            r = r.__escrita.resposta;
+          }
+          if (r && typeof r === "object" && r.erro && Object.keys(r).length === 1) falha = String(r.erro);
+          texto = JSON.stringify(r);
+          if (texto.length > 12e4) texto = texto.slice(0, 12e4) + "\u2026(cortado)";
+        } catch (e) {
+          falha = String(e?.message || e);
+        }
+        pool.query(
+          `INSERT INTO claude_registro (chave_id, project_id, ferramenta, argumentos, erro, criou, antes) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [k.id, k.projeto, nome, JSON.stringify(args).slice(0, 4e3), falha, criou ? JSON.stringify(criou) : null, antes ? JSON.stringify(antes) : null]
+        ).catch(() => {
+        });
+        return ok(falha ? { content: [{ type: "text", text: falha }], isError: true } : { content: [{ type: "text", text: texto }] });
+      }
+    }
+    if (ehNotificacao || String(p?.method || "").startsWith("notifications/")) return null;
+    return erro(-32601, `M\xE9todo n\xE3o suportado: ${p?.method}`);
+  };
+  const mcp = async (req, res) => {
+    if (req.method === "GET") {
+      res.set("Allow", "POST");
+      return res.status(405).end();
+    }
+    const k = await chaveDaRequisicao(req);
+    if (!k) return res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Chave do Claude inv\xE1lida ou revogada. Gere outra em Integra\xE7\xF5es \u203A Claude." } });
+    const corpo = req.body;
+    if (Array.isArray(corpo)) {
+      const saidas = (await Promise.all(corpo.map((p) => atender(k, p)))).filter(Boolean);
+      return saidas.length ? res.json(saidas) : res.status(202).end();
+    }
+    if (!corpo || typeof corpo !== "object") return res.status(400).json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "JSON inv\xE1lido" } });
+    const r = await atender(k, corpo);
+    return r ? res.json(r) : res.status(202).end();
+  };
+  app.all("/api/claude/mcp/:chave", mcp);
+  app.all("/api/claude/mcp", mcp);
+}
+
+// src/routes/notas-otimizacao.ts
+function setupNotasOtimizacaoRoutes(app, pool) {
+  app.delete("/api/optimizations/:id", async (req, res) => {
+    if (!req.user?.email || req.user?.clientAuth) return res.status(401).json({ error: "Sem usu\xE1rio" });
+    try {
+      const r = await pool.query(`DELETE FROM optimizations WHERE id = $1 RETURNING id, product_id`, [req.params.id]);
+      if (!r.rowCount) return res.status(404).json({ error: "Nota n\xE3o encontrada" });
+      console.log(`[notas] ${req.user.email} apagou a nota ${req.params.id} do produto ${r.rows[0].product_id}`);
+      res.json({ ok: true });
+    } catch (e) {
+      res.status(500).json({ error: e?.message || "Erro ao apagar a nota" });
+    }
+  });
 }
 
 // server.ts
@@ -5740,24 +7503,24 @@ ${contexto}` : ""}` }
 // src/routes/fatura-versoes.ts
 init_bills();
 init_fechamento();
-import crypto from "crypto";
+import crypto2 from "crypto";
 var TOLERANCIA_CONFERENCIA = 0.05;
 var cacheExtracao = /* @__PURE__ */ new Map();
 var VALIDADE_CACHE = 30 * 60 * 1e3;
 function hashArquivo(buf) {
-  return crypto.createHash("sha256").update(buf).digest("hex");
+  return crypto2.createHash("sha256").update(buf).digest("hex");
 }
-function extracaoGuardada(hash) {
-  const c = cacheExtracao.get(hash);
+function extracaoGuardada(hash2) {
+  const c = cacheExtracao.get(hash2);
   if (!c || Date.now() - c.em > VALIDADE_CACHE) {
-    cacheExtracao.delete(hash);
+    cacheExtracao.delete(hash2);
     return null;
   }
   return c.fatura;
 }
-function guardarExtracao(hash, fatura) {
+function guardarExtracao(hash2, fatura) {
   for (const [k, v] of cacheExtracao) if (Date.now() - v.em > VALIDADE_CACHE) cacheExtracao.delete(k);
-  cacheExtracao.set(hash, { fatura, em: Date.now() });
+  cacheExtracao.set(hash2, { fatura, em: Date.now() });
 }
 function conferirFatura(f) {
   const soma = Math.round(f.items.reduce((s, i) => s + i.amount, 0) * 100) / 100;
@@ -6516,14 +8279,14 @@ function setupCursosRoutes(app, pool) {
 // src/routes/estudio.ts
 import multer2 from "multer";
 import admin2 from "firebase-admin";
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 
 // src/routes/estudio-mix.ts
 import { spawn } from "child_process";
 import { promises as fs, existsSync } from "fs";
 import os from "os";
 import path from "path";
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 function binarioFfmpeg() {
   const doEnv = (process.env.FFMPEG_PATH || "").trim();
   if (doEnv) return doEnv;
@@ -6548,7 +8311,7 @@ function rodar(args) {
   });
 }
 async function comPastaTemp(fn) {
-  const dir = path.join(os.tmpdir(), `estudio-mix-${crypto2.randomUUID()}`);
+  const dir = path.join(os.tmpdir(), `estudio-mix-${crypto3.randomUUID()}`);
   await fs.mkdir(dir, { recursive: true });
   try {
     return await fn(dir);
@@ -6852,7 +8615,7 @@ async function migrateEstudio(pool) {
     SELECT 'creditos_plano', '85'
     WHERE NOT EXISTS (SELECT 1 FROM estudio.settings WHERE chave = 'creditos_plano');
   `);
-  for (const [chave, valor] of [
+  for (const [chave2, valor] of [
     ["preco_min_avatar_iii", "2.33"],
     ["preco_min_avatar_iv", "2.33"],
     ["preco_min_avatar_v", "2.33"],
@@ -6863,7 +8626,7 @@ async function migrateEstudio(pool) {
     await pool.query(
       `INSERT INTO estudio.settings (chave, valor)
        SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM estudio.settings WHERE chave = $1)`,
-      [chave, valor]
+      [chave2, valor]
     );
   }
   await pool.query(`UPDATE estudio.quotas SET modo='valor' WHERE modo='creditos'`);
@@ -6919,26 +8682,26 @@ async function modeloGeminiFlash(apiKey) {
 async function guardarNoStorage(caminho, dados, contentType) {
   const bucket = admin2.storage().bucket();
   const blob = bucket.file(caminho);
-  const token = crypto3.randomUUID();
+  const token = crypto4.randomUUID();
   await blob.save(dados, { metadata: { contentType, metadata: { firebaseStorageDownloadTokens: token } } });
   return `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(caminho)}?alt=media&token=${token}`;
 }
 var HEYGEN_BASE = "https://api.heygen.com";
 async function heygen(caminho, init = {}) {
-  const chave = (process.env.HEYGEN_API_KEY || "").trim();
-  if (!chave) throw new Error("HEYGEN_API_KEY n\xE3o configurada no servidor.");
+  const chave2 = (process.env.HEYGEN_API_KEY || "").trim();
+  if (!chave2) throw new Error("HEYGEN_API_KEY n\xE3o configurada no servidor.");
   const r = await fetch(`${HEYGEN_BASE}${caminho}`, {
     ...init,
-    headers: { "X-Api-Key": chave, ...init.headers || {} }
+    headers: { "X-Api-Key": chave2, ...init.headers || {} }
   });
-  const txt = await r.text();
+  const txt2 = await r.text();
   let json = {};
   try {
-    json = txt ? JSON.parse(txt) : {};
+    json = txt2 ? JSON.parse(txt2) : {};
   } catch {
   }
   if (!r.ok) {
-    const msg = json?.error?.message || json?.message || txt.slice(0, 300) || `HTTP ${r.status}`;
+    const msg = json?.error?.message || json?.message || txt2.slice(0, 300) || `HTTP ${r.status}`;
     if (r.status === 402 || /balance|quota|credit/i.test(String(msg))) {
       throw new Error("Saldo de API do HeyGen esgotado. Recarregue a carteira no painel deles.");
     }
@@ -6957,13 +8720,13 @@ function voiceIdDeClonagem(nome) {
   if (!/^[a-zA-Z]/.test(base)) base = "v" + base;
   return `${base}${Math.floor(Date.now() / 1e3)}`;
 }
-async function subirAudioDeClonagem(chave, grupo, nomeArquivo, audio) {
+async function subirAudioDeClonagem(chave2, grupo, nomeArquivo, audio) {
   const form = new FormData();
   form.append("file", new Blob([new Uint8Array(audio)]), nomeArquivo);
   form.append("purpose", "voice_clone");
   const r = await fetch(comGroupId(`${MINIMAX_BASE}/v1/files/upload`, grupo), {
     method: "POST",
-    headers: { Authorization: `Bearer ${chave}` },
+    headers: { Authorization: `Bearer ${chave2}` },
     body: form
   });
   const out = await r.json().catch(() => ({}));
@@ -6976,10 +8739,10 @@ async function subirAudioDeClonagem(chave, grupo, nomeArquivo, audio) {
   if (!fileId) throw new Error("A MiniMax n\xE3o devolveu file_id.");
   return Number(fileId);
 }
-async function clonarVozMiniMax(chave, grupo, voiceId, fileId) {
+async function clonarVozMiniMax(chave2, grupo, voiceId, fileId) {
   const r = await fetch(comGroupId(`${MINIMAX_BASE}/v1/voice_clone`, grupo), {
     method: "POST",
-    headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${chave2}`, "Content-Type": "application/json" },
     body: JSON.stringify({ file_id: fileId, voice_id: voiceId })
     // numérico de propósito
   });
@@ -7000,9 +8763,9 @@ function setupEstudioRoutes(app, pool) {
     try {
       const { role } = await ctx(req);
       if (!gereCatalogo(role)) return res.status(403).json({ error: "Apenas o super admin ou o diretor operacional." });
-      const chave = (process.env.MINIMAX_API_KEY || "").trim();
+      const chave2 = (process.env.MINIMAX_API_KEY || "").trim();
       const grupo = (process.env.MINIMAX_GROUP_ID || "").trim();
-      if (!chave) return res.status(503).json({ error: "MINIMAX_API_KEY n\xE3o configurada no servidor." });
+      if (!chave2) return res.status(503).json({ error: "MINIMAX_API_KEY n\xE3o configurada no servidor." });
       const nome = String(req.body?.name || "").trim();
       if (!nome) return res.status(400).json({ error: "D\xEA um nome para a voz." });
       if (!req.file) return res.status(400).json({ error: "Envie o \xE1udio de refer\xEAncia." });
@@ -7010,9 +8773,9 @@ function setupEstudioRoutes(app, pool) {
       if (!FORMATOS_CLONAGEM.includes(ext)) {
         return res.status(400).json({ error: `Formato ${ext || "desconhecido"} n\xE3o serve. Use mp3, m4a ou wav.` });
       }
-      const fileId = await subirAudioDeClonagem(chave, grupo, req.file.originalname, req.file.buffer);
+      const fileId = await subirAudioDeClonagem(chave2, grupo, req.file.originalname, req.file.buffer);
       const voiceId = voiceIdDeClonagem(nome);
-      await clonarVozMiniMax(chave, grupo, voiceId, fileId);
+      await clonarVozMiniMax(chave2, grupo, voiceId, fileId);
       const r = await pool.query(
         `INSERT INTO estudio.voices (voice_id, name, client_ref, is_cloned, active)
          VALUES ($1, $2, $3, true, true) RETURNING *`,
@@ -7314,10 +9077,10 @@ function setupEstudioRoutes(app, pool) {
           [String(q.email).toLowerCase(), q.modo === "videos" ? "videos" : "valor", Math.max(0, Math.round(Number(q.limite) || 0))]
         );
       }
-      const gravarSetting = (chave, valor) => c.query(
+      const gravarSetting = (chave2, valor) => c.query(
         `INSERT INTO estudio.settings (chave, valor, updated_at) VALUES ($1,$2,now())
          ON CONFLICT (chave) DO UPDATE SET valor=EXCLUDED.valor, updated_at=now()`,
-        [chave, String(valor)]
+        [chave2, String(valor)]
       );
       if (mexeEmDinheiro && preco_minuto) {
         for (const eng of ["avatar_iii", "avatar_iv", "avatar_v"]) {
@@ -7407,8 +9170,8 @@ function setupEstudioRoutes(app, pool) {
     try {
       const { role } = await ctx(req);
       if (!gereCatalogo(role)) return res.status(403).json({ error: "Apenas o super admin ou o diretor operacional." });
-      const chave = (process.env.MINIMAX_API_KEY || "").trim();
-      if (!chave) return res.status(503).json({ error: "MINIMAX_API_KEY n\xE3o configurada no servidor." });
+      const chave2 = (process.env.MINIMAX_API_KEY || "").trim();
+      if (!chave2) return res.status(503).json({ error: "MINIMAX_API_KEY n\xE3o configurada no servidor." });
       const grupo = (process.env.MINIMAX_GROUP_ID || "").trim();
       const modelo = (process.env.MINIMAX_TTS_MODEL || "speech-2.8-hd").trim();
       const texto = String(req.body?.texto || "").trim();
@@ -7419,7 +9182,7 @@ function setupEstudioRoutes(app, pool) {
       const url = grupo ? `${MINIMAX_BASE}/v1/t2a_v2?GroupId=${encodeURIComponent(grupo)}` : `${MINIMAX_BASE}/v1/t2a_v2`;
       const r = await fetch(url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${chave2}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           model: modelo,
           text: texto,
@@ -7450,8 +9213,8 @@ function setupEstudioRoutes(app, pool) {
     try {
       const email = emailDoToken2(req);
       if (!email) return res.status(401).json({ error: "N\xE3o autenticado." });
-      const chave = (process.env.MINIMAX_API_KEY || "").trim();
-      if (!chave) return res.status(503).json({ error: "MINIMAX_API_KEY n\xE3o configurada no servidor." });
+      const chave2 = (process.env.MINIMAX_API_KEY || "").trim();
+      if (!chave2) return res.status(503).json({ error: "MINIMAX_API_KEY n\xE3o configurada no servidor." });
       const grupo = (process.env.MINIMAX_GROUP_ID || "").trim();
       const MODELOS = ["speech-2.8-hd", "speech-2.8-turbo"];
       const padrao = (process.env.MINIMAX_TTS_MODEL || "speech-2.8-hd").trim();
@@ -7512,7 +9275,7 @@ function setupEstudioRoutes(app, pool) {
         const url = grupo ? `${MINIMAX_BASE}/v1/t2a_v2?GroupId=${encodeURIComponent(grupo)}` : `${MINIMAX_BASE}/v1/t2a_v2`;
         const r = await fetch(url, {
           method: "POST",
-          headers: { Authorization: `Bearer ${chave}`, "Content-Type": "application/json" },
+          headers: { Authorization: `Bearer ${chave2}`, "Content-Type": "application/json" },
           body: JSON.stringify({
             model: modelo,
             text: script,
@@ -7970,22 +9733,22 @@ function emailDoToken3(req) {
   return typeof e === "string" && e.includes("@") ? e.toLowerCase().trim() : null;
 }
 async function zapsign(caminho, init = {}) {
-  const chave = (process.env.ZAPSIGN_API_TOKEN || "").trim();
-  if (!chave) throw new Error("ZAPSIGN_API_TOKEN n\xE3o configurada no servidor.");
+  const chave2 = (process.env.ZAPSIGN_API_TOKEN || "").trim();
+  if (!chave2) throw new Error("ZAPSIGN_API_TOKEN n\xE3o configurada no servidor.");
   const r = await fetch(`${ZAPSIGN_BASE}${caminho}`, {
     ...init,
     headers: {
-      Authorization: `Bearer ${chave}`,
+      Authorization: `Bearer ${chave2}`,
       "Content-Type": "application/json",
       ...init.headers || {}
     }
   });
-  const txt = await r.text();
+  const txt2 = await r.text();
   let json = {};
   try {
-    json = txt ? JSON.parse(txt) : {};
+    json = txt2 ? JSON.parse(txt2) : {};
   } catch {
-    json = { raw: txt };
+    json = { raw: txt2 };
   }
   if (!r.ok) {
     const detalhe = json?.detail || (json && typeof json === "object" ? Object.entries(json).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`).join(" \xB7 ") : "");
@@ -8278,7 +10041,7 @@ function loadFirebasePrivateKey() {
   const norm2 = (k) => (k || "").trim().replace(/^["']|["']$/g, "").replace(/\\r\\n/g, "\n").replace(/\\\\n/g, "\n").replace(/\\n/g, "\n").replace(/\\r/g, "");
   const isValid = (k) => {
     try {
-      crypto4.createPrivateKey(k);
+      crypto5.createPrivateKey(k);
       return true;
     } catch {
       return false;
@@ -8400,7 +10163,7 @@ async function verifyFirebaseToken(token) {
   }
   const signatureInput = parts[0] + "." + parts[1];
   const signature = Buffer.from(parts[2], "base64url");
-  const verify = crypto4.createVerify("RSA-SHA256");
+  const verify = crypto5.createVerify("RSA-SHA256");
   verify.update(signatureInput);
   const valid = verify.verify(publicKey, signature);
   if (!valid) throw new Error("Assinatura JWT inv\xE1lida");
@@ -8414,6 +10177,8 @@ var PUBLIC_ROUTES = [
   { pattern: /^\/api\/nps\/submit$/, method: "POST" },
   { pattern: /^\/api\/crm-comercial\/webhook$/, method: "POST" },
   { pattern: /^\/api\/public\// },
+  { pattern: /^\/api\/claude\/mcp(\/|$)/ },
+  // conector do Claude: quem autentica é a chave (claude-conector.ts)
   { pattern: /^\/api\/crm\/webhooks\/trigger\/whatsapp\// },
   { pattern: /^\/api\/hiring\/public\// },
   { pattern: /^\/api\/hiring\/candidates\/\d+\/saboteurs$/ },
@@ -8452,17 +10217,17 @@ var clientAuthSecret = null;
 var b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 var b64urlToBuf = (s) => Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64");
 function hashPassword(pw) {
-  const salt = crypto4.randomBytes(16).toString("hex");
-  const hash = crypto4.scryptSync(pw, salt, 64).toString("hex");
-  return `${salt}:${hash}`;
+  const salt = crypto5.randomBytes(16).toString("hex");
+  const hash2 = crypto5.scryptSync(pw, salt, 64).toString("hex");
+  return `${salt}:${hash2}`;
 }
 function verifyPassword(pw, stored) {
   try {
-    const [salt, hash] = String(stored).split(":");
-    if (!salt || !hash) return false;
-    const h = crypto4.scryptSync(pw, salt, 64);
-    const hb = Buffer.from(hash, "hex");
-    return h.length === hb.length && crypto4.timingSafeEqual(h, hb);
+    const [salt, hash2] = String(stored).split(":");
+    if (!salt || !hash2) return false;
+    const h = crypto5.scryptSync(pw, salt, 64);
+    const hb = Buffer.from(hash2, "hex");
+    return h.length === hb.length && crypto5.timingSafeEqual(h, hb);
   } catch {
     return false;
   }
@@ -8470,7 +10235,7 @@ function verifyPassword(pw, stored) {
 function signClientToken(payload) {
   if (!clientAuthSecret) throw new Error("clientAuthSecret ausente");
   const body = b64url(Buffer.from(JSON.stringify(payload)));
-  const sig = b64url(crypto4.createHmac("sha256", clientAuthSecret).update(body).digest());
+  const sig = b64url(crypto5.createHmac("sha256", clientAuthSecret).update(body).digest());
   return `${body}.${sig}`;
 }
 function verifyClientToken(token) {
@@ -8478,9 +10243,9 @@ function verifyClientToken(token) {
     if (!clientAuthSecret || !token || token.indexOf(".") < 0) return null;
     const [body, sig] = token.split(".");
     if (!body || !sig) return null;
-    const expected = b64url(crypto4.createHmac("sha256", clientAuthSecret).update(body).digest());
+    const expected = b64url(crypto5.createHmac("sha256", clientAuthSecret).update(body).digest());
     const a = Buffer.from(sig), b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto4.timingSafeEqual(a, b)) return null;
+    if (a.length !== b.length || !crypto5.timingSafeEqual(a, b)) return null;
     const payload = JSON.parse(b64urlToBuf(body).toString("utf8"));
     if (payload.typ !== "client") return null;
     if (payload.exp && Date.now() / 1e3 > payload.exp) return null;
@@ -8653,8 +10418,8 @@ async function startServer() {
   function encryptToken(plainText) {
     if (!TOKEN_ENCRYPTION_KEY) throw new Error("TOKEN_ENCRYPTION_KEY not configured");
     const key = Buffer.from(TOKEN_ENCRYPTION_KEY, "hex");
-    const iv = crypto4.randomBytes(12);
-    const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
+    const iv = crypto5.randomBytes(12);
+    const cipher = crypto5.createCipheriv("aes-256-gcm", key, iv);
     const encrypted = Buffer.concat([cipher.update(plainText, "utf8"), cipher.final()]);
     const authTag = cipher.getAuthTag();
     return `${iv.toString("hex")}:${authTag.toString("hex")}:${encrypted.toString("hex")}`;
@@ -8663,7 +10428,7 @@ async function startServer() {
     if (!TOKEN_ENCRYPTION_KEY) throw new Error("TOKEN_ENCRYPTION_KEY not configured");
     const [ivHex, authTagHex, ciphertextHex] = encryptedStr.split(":");
     const key = Buffer.from(TOKEN_ENCRYPTION_KEY, "hex");
-    const decipher = crypto4.createDecipheriv("aes-256-gcm", key, Buffer.from(ivHex, "hex"));
+    const decipher = crypto5.createDecipheriv("aes-256-gcm", key, Buffer.from(ivHex, "hex"));
     decipher.setAuthTag(Buffer.from(authTagHex, "hex"));
     return decipher.update(ciphertextHex, "hex", "utf8") + decipher.final("utf8");
   }
@@ -10467,7 +12232,7 @@ async function startServer() {
     if (sec.rows[0]?.value) {
       clientAuthSecret = sec.rows[0].value;
     } else {
-      const gen = crypto4.randomBytes(48).toString("hex");
+      const gen = crypto5.randomBytes(48).toString("hex");
       await pool.query(`INSERT INTO app_secrets (key, value) VALUES ('client_auth', $1) ON CONFLICT (key) DO NOTHING`, [gen]);
       const re = await pool.query(`SELECT value FROM app_secrets WHERE key = 'client_auth'`);
       clientAuthSecret = re.rows[0]?.value || gen;
@@ -10749,7 +12514,7 @@ async function startServer() {
       if (!row.rows[0]) return res.status(404).json({ error: "Solicita\xE7\xE3o n\xE3o encontrada." });
       const proj = await pool.query("SELECT partner FROM projects WHERE id = $1", [req.portalProjectId]);
       const existing = Array.isArray(row.rows[0].comments) ? row.rows[0].comments : [];
-      const comment = { id: crypto4.randomUUID(), author: proj.rows[0]?.partner || "Cliente", authorType: "client", text: String(text).trim(), createdAt: (/* @__PURE__ */ new Date()).toISOString() };
+      const comment = { id: crypto5.randomUUID(), author: proj.rows[0]?.partner || "Cliente", authorType: "client", text: String(text).trim(), createdAt: (/* @__PURE__ */ new Date()).toISOString() };
       const merged = [...existing, comment];
       await pool.query("UPDATE project_requests SET comments = $1 WHERE id = $2", [JSON.stringify(merged), req.params.id]);
       res.status(201).json(comment);
@@ -10773,7 +12538,7 @@ async function startServer() {
         if (firebaseAdminReady) {
           const bucket = admin3.storage().bucket();
           const blob = bucket.file(path3);
-          const token = crypto4.randomUUID();
+          const token = crypto5.randomUUID();
           await blob.save(f.buffer, { metadata: { contentType: f.mimetype, metadata: { firebaseStorageDownloadTokens: token } } });
           url = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodeURIComponent(path3)}?alt=media&token=${token}`;
         } else {
@@ -10874,12 +12639,12 @@ async function startServer() {
       if (!password && !existing.rows[0]) return res.status(400).json({ error: "Defina uma senha para a nova conta." });
       if (password && String(password).length < 6) return res.status(400).json({ error: "A senha precisa de ao menos 6 caracteres." });
       if (password) {
-        const hash = hashPassword(password);
+        const hash2 = hashPassword(password);
         await pool.query(`
           INSERT INTO client_users (email, password_hash, name, project_id, active)
           VALUES ($1, $2, $3, $4, TRUE)
           ON CONFLICT (email) DO UPDATE SET password_hash = EXCLUDED.password_hash, name = EXCLUDED.name, project_id = EXCLUDED.project_id, active = TRUE
-        `, [email, hash, displayName, projectId]);
+        `, [email, hash2, displayName, projectId]);
       } else {
         await pool.query("UPDATE client_users SET name = $2, project_id = $3 WHERE email = $1", [email, displayName, projectId]);
       }
@@ -11074,7 +12839,7 @@ async function startServer() {
       const row = await pool.query("SELECT comments FROM project_requests WHERE id = $1", [req.params.id]);
       if (!row.rows[0]) return res.status(404).json({ error: "Solicita\xE7\xE3o n\xE3o encontrada." });
       const existing = Array.isArray(row.rows[0].comments) ? row.rows[0].comments : [];
-      const comment = { id: crypto4.randomUUID(), author: author || "Equipe Grape", authorType: "team", text: String(text).trim(), createdAt: (/* @__PURE__ */ new Date()).toISOString() };
+      const comment = { id: crypto5.randomUUID(), author: author || "Equipe Grape", authorType: "team", text: String(text).trim(), createdAt: (/* @__PURE__ */ new Date()).toISOString() };
       const merged = [...existing, comment];
       await pool.query("UPDATE project_requests SET comments = $1 WHERE id = $2", [JSON.stringify(merged), req.params.id]);
       res.status(201).json(comment);
@@ -11288,8 +13053,8 @@ async function startServer() {
                 );
                 const seqInfo = await pool.query(`SELECT skip_weekends FROM crm_sequences WHERE id = $1`, [cfg.sequence_id]);
                 const pularFds = seqInfo.rows[0]?.skip_weekends ?? true;
-                const hojeSP2 = (/* @__PURE__ */ new Date()).toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
-                const base = /* @__PURE__ */ new Date(`${hojeSP2}T12:00:00Z`);
+                const hojeSP3 = (/* @__PURE__ */ new Date()).toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+                const base = /* @__PURE__ */ new Date(`${hojeSP3}T12:00:00Z`);
                 const somarDias = (dias) => {
                   const d = new Date(base);
                   let somados = 0;
@@ -11794,13 +13559,6 @@ async function startServer() {
           }
           if (p.products && Array.isArray(p.products)) {
             console.log(`[SAVE] Processando ${p.products.length} produtos para o projeto ${p.id}`);
-            const currentProductIdsResult = await pool.query("SELECT id FROM products WHERE project_id = $1", [p.id]);
-            const currentProductIds = currentProductIdsResult.rows.map((r) => r.id);
-            const incomingProductIds = p.products.map((prod) => prod.id);
-            const productsToDelete = currentProductIds.filter((id) => !incomingProductIds.includes(id));
-            if (productsToDelete.length > 0) {
-              await pool.query("DELETE FROM products WHERE id = ANY($1)", [productsToDelete]);
-            }
             for (const prod of p.products) {
               try {
                 await pool.query(
@@ -11858,13 +13616,6 @@ async function startServer() {
               }
               if (prod.optimizations && Array.isArray(prod.optimizations)) {
                 console.log(`[SAVE] Processando ${prod.optimizations.length} otimiza\xE7\xF5es para o produto ${prod.id}`);
-                const currentOptIdsResult = await pool.query("SELECT id FROM optimizations WHERE product_id = $1", [prod.id]);
-                const currentOptIds = currentOptIdsResult.rows.map((r) => r.id);
-                const incomingOptIds = prod.optimizations.map((o) => o.id);
-                const optsToDelete = currentOptIds.filter((id) => !incomingOptIds.includes(id));
-                if (optsToDelete.length > 0) {
-                  await pool.query("DELETE FROM optimizations WHERE id = ANY($1)", [optsToDelete]);
-                }
                 for (const opt of prod.optimizations) {
                   try {
                     await pool.query(
@@ -12082,7 +13833,7 @@ async function startServer() {
       const a = req.body || {};
       if (!a.nome || !String(a.nome).trim()) return res.status(400).json({ error: "Nome da a\xE7\xE3o \xE9 obrigat\xF3rio." });
       if (!a.nicho) return res.status(400).json({ error: "Nicho \xE9 obrigat\xF3rio." });
-      const id = String(a.id || crypto4.randomUUID());
+      const id = String(a.id || crypto5.randomUUID());
       const r = await pool.query(
         `INSERT INTO playbook_acoes
            (id, nicho, nome, status, custo_lead_min, custo_lead_max, custo_lead_medio,
@@ -12129,7 +13880,7 @@ async function startServer() {
             cac_min, cac_max, contratos_min, contratos_max, observacoes)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
         [
-          crypto4.randomUUID(),
+          crypto5.randomUUID(),
           id,
           old.updated_at || /* @__PURE__ */ new Date(),
           old.status,
@@ -12219,11 +13970,11 @@ async function startServer() {
       `);
       const porNicho = /* @__PURE__ */ new Map();
       for (const r of rows) {
-        const chave = r.nicho;
-        if (!porNicho.has(chave)) {
-          porNicho.set(chave, {
-            nicho: chave === "__sem_pasta__" ? "Sem nicho definido" : chave,
-            semPasta: chave === "__sem_pasta__",
+        const chave2 = r.nicho;
+        if (!porNicho.has(chave2)) {
+          porNicho.set(chave2, {
+            nicho: chave2 === "__sem_pasta__" ? "Sem nicho definido" : chave2,
+            semPasta: chave2 === "__sem_pasta__",
             produtos: 0,
             parceiros: 0,
             investimento: 0,
@@ -12233,7 +13984,7 @@ async function startServer() {
             acoes: []
           });
         }
-        const n2 = porNicho.get(chave);
+        const n2 = porNicho.get(chave2);
         const acao = {
           nome: r.acao,
           produtos: Number(r.produtos),
@@ -12272,9 +14023,9 @@ async function startServer() {
       `);
       const clientesPorAcao = /* @__PURE__ */ new Map();
       for (const r of cli.rows) {
-        const chave = `${r.nicho}||${r.acao}`;
-        if (!clientesPorAcao.has(chave)) clientesPorAcao.set(chave, []);
-        clientesPorAcao.get(chave).push({
+        const chave2 = `${r.nicho}||${r.acao}`;
+        if (!clientesPorAcao.has(chave2)) clientesPorAcao.set(chave2, []);
+        clientesPorAcao.get(chave2).push({
           projectId: r.project_id,
           parceiro: r.parceiro || "(parceiro removido)",
           squad: r.squad || null,
@@ -12285,8 +14036,8 @@ async function startServer() {
           status: r.status || null
         });
       }
-      for (const [chave, n2] of porNicho) {
-        for (const a of n2.acoes) a.clientes = clientesPorAcao.get(`${chave}||${a.nome}`) || [];
+      for (const [chave2, n2] of porNicho) {
+        for (const a of n2.acoes) a.clientes = clientesPorAcao.get(`${chave2}||${a.nome}`) || [];
       }
       const parc = await pool.query(`
         SELECT COALESCE(f.name, '__sem_pasta__') AS nicho, COUNT(DISTINCT p.project_id)::int AS parceiros
@@ -12345,7 +14096,7 @@ async function startServer() {
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
            ON CONFLICT (id) DO NOTHING`,
           [
-            String(a.id || crypto4.randomUUID()),
+            String(a.id || crypto5.randomUUID()),
             a.nicho,
             String(a.nome).trim(),
             a.status || "a_testar",
@@ -13493,7 +15244,7 @@ async function startServer() {
         const finalPageId = page_id || null;
         const insertedRows = [];
         for (let i = 0; i < DEFAULT_SECTIONS.length; i++) {
-          const newId = crypto4.randomUUID();
+          const newId = crypto5.randomUUID();
           const ins = await pool.query(
             `INSERT INTO todo_sections (id, project_id, page_id, name, is_default, order_index)
              VALUES ($1, $2, $3, $4, true, $5) RETURNING *`,
@@ -13515,7 +15266,7 @@ async function startServer() {
       const { project_id, page_id, name, is_fixed, is_default, order_index } = req.body;
       console.log("[TODO-SECTIONS POST] body:", { project_id, page_id, name, is_default, order_index });
       if (!project_id || !name) return res.status(400).json({ error: "project_id and name required" });
-      const newId = crypto4.randomUUID();
+      const newId = crypto5.randomUUID();
       const finalPageId = page_id || null;
       const result = await pool.query(
         `INSERT INTO todo_sections (id, project_id, page_id, name, is_default, order_index) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
@@ -13601,7 +15352,7 @@ async function startServer() {
       if (firebaseAdminReady) {
         const bucket = admin3.storage().bucket();
         const blob = bucket.file(fileName);
-        const token = crypto4.randomUUID();
+        const token = crypto5.randomUUID();
         await blob.save(file.buffer, {
           metadata: { contentType: file.mimetype, metadata: { firebaseStorageDownloadTokens: token } }
         });
@@ -16166,12 +17917,12 @@ async function startServer() {
       let conferencia = null;
       if (isPDF) {
         if (!fileBuf) return res.status(400).json({ error: "PDF precisa ser enviado em base64 (fileData)." });
-        const hash = hashArquivo(fileBuf);
+        const hash2 = hashArquivo(fileBuf);
         const forcar = req.body.forcar_conferencia === true;
-        let fatura = forcar ? extracaoGuardada(hash) : null;
+        let fatura = forcar ? extracaoGuardada(hash2) : null;
         if (!fatura) {
           fatura = await extrairFaturaPDF(fileBuf, { billingMonth, fileName: req.body.fileName || "" });
-          guardarExtracao(hash, fatura);
+          guardarExtracao(hash2, fatura);
         }
         const abaEsperada = { asaas: "asaas_cartao", sicredi: "sicredi" };
         const contaDoPdf = abaEsperada[fatura.emissor];
@@ -16212,7 +17963,7 @@ async function startServer() {
           const key = `${t.dtposted}_${t.memo}_${t.trnamt.toFixed(2)}_${t.card || ""}`;
           const n2 = occPdf.get(key) || 0;
           occPdf.set(key, n2 + 1);
-          t.fitid = crypto4.createHash("md5").update(`${key}_${n2}`).digest("hex").slice(0, 16);
+          t.fitid = crypto5.createHash("md5").update(`${key}_${n2}`).digest("hex").slice(0, 16);
         }
       } else if (isCSV) {
         const lines = content.split(/\r?\n/);
@@ -16319,7 +18070,7 @@ async function startServer() {
           const key = `${t.dtposted}_${t.memo}_${t.trnamt.toFixed(2)}_${t.card || ""}`;
           const n2 = occ.get(key) || 0;
           occ.set(key, n2 + 1);
-          t.fitid = crypto4.createHash("md5").update(`${key}_${n2}`).digest("hex").slice(0, 16);
+          t.fitid = crypto5.createHash("md5").update(`${key}_${n2}`).digest("hex").slice(0, 16);
         }
       } else {
         const trnRegex = /<STMTTRN>[\s\S]*?<\/STMTTRN>/gi;
@@ -17540,16 +19291,19 @@ async function startServer() {
           COUNT(*)::int                                                                        AS total_leads,
           COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") <> 'Menos de R$ 10 mil' AND "FATURAMENTO" IS NOT NULL AND TRIM("FATURAMENTO") <> '')::int AS leads_qualificados
          FROM formulario
-         ${dateFilter}`,
+         ${dateFilter ? `${dateFilter} AND ${sqlFormConta()}` : `WHERE ${sqlFormConta()}`}`,
         dateParams
       );
       const formDailyResult = await pool.query(
         `SELECT
           TO_CHAR(day, 'YYYY-MM-DD')    AS date,
           COUNT(*)::int                  AS leads,
-          COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") <> 'Menos de R$ 10 mil' AND "FATURAMENTO" IS NOT NULL AND TRIM("FATURAMENTO") <> '')::int AS qualificados
+          COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") <> 'Menos de R$ 10 mil' AND "FATURAMENTO" IS NOT NULL AND TRIM("FATURAMENTO") <> '')::int AS qualificados,
+          -- Faturamento acima de R$ 10 mil = as tr\xEAs faixas do formul\xE1rio, nomeadas (o campo tamb\xE9m tem respostas
+          -- antigas de tempo de OAB, "Mais de 5 anos", que o "qualificados" acima conta por engano)
+          COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") IN ('De R$10 a R$20 mil', 'De R$20 a R$50 mil', 'Acima de R$50 mil'))::int AS acima_10k
          FROM formulario
-         ${dateFilter}
+         ${dateFilter ? `${dateFilter} AND ${sqlFormConta()}` : `WHERE ${sqlFormConta()}`}
          GROUP BY day ORDER BY day`,
         dateParams
       );
@@ -17558,7 +19312,7 @@ async function startServer() {
           "NICHO"        AS nicho,
           COUNT(*)::int  AS total
          FROM formulario
-         ${dateFilter}
+         ${dateFilter ? `${dateFilter} AND ${sqlFormConta()}` : `WHERE ${sqlFormConta()}`}
          GROUP BY "NICHO"
          ORDER BY total DESC`,
         dateParams
@@ -18711,7 +20465,7 @@ async function startServer() {
             }
             const agg = meta.metrica === "valor" ? "COALESCE(SUM(valor), 0)" : "COUNT(*)";
             const q = await pool.query(
-              `SELECT ${agg} AS total FROM crm_comercial_leads ${where}`,
+              `SELECT ${agg} AS total FROM crm_comercial_leads ${where} AND ${sqlLeadConta()}`,
               params
             );
             valorAtual = Number(q.rows[0]?.total || 0);
@@ -18961,7 +20715,7 @@ async function startServer() {
         params.push(`%${search}%`);
         paramIdx++;
       }
-      query += " ORDER BY created_at DESC";
+      query += " ORDER BY (ordem IS NULL) DESC, ordem ASC, created_at DESC";
       const result = await pool.query(query, params);
       res.json(result.rows);
     } catch (err) {
@@ -20505,11 +22259,11 @@ async function startServer() {
       const result = await pool.query("SELECT form_webhook_url, whatsapp_webhook_url, inbound_token, inbound_kanban_id, inbound_coluna, inbound_responsavel_id, inbound_valor FROM crm_webhook_settings WHERE user_id = $1", [user_id]);
       let settings = result.rows[0];
       if (settings && !settings.inbound_token) {
-        const token = crypto4.randomUUID();
+        const token = crypto5.randomUUID();
         await pool.query("UPDATE crm_webhook_settings SET inbound_token = $1 WHERE user_id = $2", [token, user_id]);
         settings.inbound_token = token;
       } else if (!settings) {
-        const token = crypto4.randomUUID();
+        const token = crypto5.randomUUID();
         await pool.query("INSERT INTO crm_webhook_settings (user_id, inbound_token) VALUES ($1, $2)", [user_id, token]);
         settings = { form_webhook_url: "", whatsapp_webhook_url: "", inbound_token: token, inbound_kanban_id: "", inbound_coluna: "", inbound_responsavel_id: "", inbound_valor: 0 };
       }
@@ -20941,10 +22695,10 @@ async function startServer() {
          LIMIT 5`
       );
       const leadsHojeRes = await pool.query(
-        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE created_at::date = CURRENT_DATE`
+        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE created_at::date = CURRENT_DATE AND ${sqlLeadConta()}`
       );
       const leadsMesRes = await pool.query(
-        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE TO_CHAR(created_at, 'YYYY-MM') = $1`,
+        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE TO_CHAR(created_at, 'YYYY-MM') = $1 AND ${sqlLeadConta()}`,
         [currentMonth]
       );
       const leadsRecentesRes = await pool.query(
@@ -21212,28 +22966,19 @@ async function startServer() {
         `SELECT id FROM crm_comercial_kanbans WHERE LOWER(nome) LIKE '%perdido%' LIMIT 1`
       ).catch(() => ({ rows: [] }));
       const perdidosKanbanId = perdidosKanban.rows[0]?.id || null;
-      const lossReasonsMonth = comercialKanbanId ? await pool.query(`
+      const lossReasonsMonth = await pool.query(`
         SELECT
           COALESCE(lr.name, 'Sem motivo') AS name,
           COUNT(cl.id) AS total
         FROM crm_comercial_leads cl
         LEFT JOIN crm_comercial_loss_reasons lr ON cl.loss_reason_id = lr.id
         WHERE cl.is_lost = true
-          AND (
-            cl.kanban_id::text = $3::text
-            OR (
-              $4::text IS NOT NULL AND cl.kanban_id::text = $4::text 
-              AND cl.coluna::text IN (
-                SELECT id::text FROM crm_comercial_columns 
-                WHERE kanban_id::text = $4::text AND (LOWER(title) LIKE '%venda%' OR LOWER(title) LIKE '%comercial%') AND LOWER(title) NOT LIKE '%pr%'
-              )
-            )
-          )
+          AND ${sqlPassouReuniao("cl")}
           AND cl.updated_at >= $1 AND cl.updated_at <= ($2::date + interval '1 day')
-          ${vendedorId ? "AND cl.responsavel_id = $5" : ""}
+          ${vendedorId ? "AND cl.responsavel_id = $3" : ""}
         GROUP BY lr.name
         ORDER BY total DESC
-      `, [startDate, endDate, comercialKanbanId, perdidosKanbanId, ...vendedorParam]) : { rows: [] };
+      `, [startDate, endDate, ...vendedorParam]);
       const lossReasonsPreVendas = preVendasKanbanId ? await pool.query(`
         SELECT
           COALESCE(lr.name, 'Sem motivo') AS name,
@@ -21258,19 +23003,19 @@ async function startServer() {
       const leadsMonth = await pool.query(`
         SELECT COUNT(*) AS total
         FROM crm_comercial_leads
-        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
       `, [startDate, endDate]);
       const leadsPrev = await pool.query(`
         SELECT COUNT(*) AS total
         FROM crm_comercial_leads
-        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
       `, [prevStart, prevEnd]);
       const leadsPerDay = await pool.query(`
         SELECT
           created_at::date AS dia,
           COUNT(*) AS total
         FROM crm_comercial_leads
-        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
         GROUP BY created_at::date
         ORDER BY dia ASC
       `, [startDate, endDate]);
@@ -21325,17 +23070,17 @@ async function startServer() {
         WITH lead_columns AS (
           SELECT id as lead_id, coluna::text as col_id 
           FROM crm_comercial_leads 
-          WHERE kanban_id::text = $3::text AND created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+          WHERE kanban_id::text = $3::text AND created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
           UNION
           SELECT l.id as lead_id, h.to_coluna::text as col_id 
           FROM crm_comercial_leads l 
           JOIN crm_comercial_history h ON h.lead_id = l.id 
-          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.to_coluna IS NOT NULL
+          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.to_coluna IS NOT NULL AND ${sqlLeadConta("l")}
           UNION
           SELECT l.id as lead_id, h.from_coluna::text as col_id 
           FROM crm_comercial_leads l 
           JOIN crm_comercial_history h ON h.lead_id = l.id 
-          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.from_coluna IS NOT NULL
+          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.from_coluna IS NOT NULL AND ${sqlLeadConta("l")}
         )
         SELECT c.title, c.order_index, COUNT(DISTINCT lc.lead_id) as total
         FROM crm_comercial_columns c
@@ -21348,7 +23093,7 @@ async function startServer() {
         SELECT COALESCE(NULLIF(origem, ''), 'Desconhecido') as origem, COUNT(id) as total
         FROM crm_comercial_leads
         WHERE kanban_id::text = $3::text
-          AND created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+          AND created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
         GROUP BY COALESCE(NULLIF(origem, ''), 'Desconhecido')
         ORDER BY total DESC
       `, [startDate, endDate, preVendasKanbanId]) : { rows: [] };
@@ -25465,6 +27210,14 @@ ${instrucoes_extras}` : ""}
   setupClienteHistoricoRoutes(app, pool);
   setupFechamentoDetalheRoutes(app, pool);
   setupGerentesRoutes(app, pool);
+  setupRoadmapIaRoutes(app, pool);
+  setupCatalogoAcoesRoutes(app, pool);
+  setupCrmOrdemCardsRoutes(app, pool);
+  setupFunilMetasRoutes(app, pool);
+  setupMarketingExtrasRoutes(app, pool);
+  setupClaudeConectorRoutes(app, pool);
+  setupNotasOtimizacaoRoutes(app, pool);
+  migrarLeadsValidos(pool);
   migrateCrmReunioes(pool).catch((e) => console.error("[crm-reunioes] migrate:", e.message));
   await migrateCursos(pool).catch((e) => console.warn("[cursos] migrate:", e.message));
   setupCursosRoutes(app, pool);

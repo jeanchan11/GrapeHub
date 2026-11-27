@@ -4617,21 +4617,20 @@ const CrmComercial = () => {
       return;
     }
 
-    setLeads(prev => {
-      const activeIndex = prev.findIndex(l => l.id === leadId);
-      const overIndex = prev.findIndex(l => l.id === overId);
-
-      if (activeIndex === -1) return prev;
-
-      let newLeads = [...prev];
+    // Calcula a lista final aqui (não dentro do setLeads) para saber a ordem que vai para o banco
+    const activeIndex = leads.findIndex(l => l.id === leadId);
+    const overIndex = leads.findIndex(l => l.id === overId);
+    let newLeads = [...leads];
+    if (activeIndex !== -1) {
       newLeads[activeIndex] = { ...newLeads[activeIndex], coluna: newColumn };
-
-      if (overIndex !== -1 && activeIndex !== overIndex) {
-        newLeads = arrayMove(newLeads, activeIndex, overIndex);
-      }
-
-      return newLeads;
-    });
+      if (overIndex !== -1 && activeIndex !== overIndex) newLeads = arrayMove(newLeads, activeIndex, overIndex);
+      setLeads(newLeads);
+      // Ordem vertical da coluna de destino — sem isso, recarregar voltava à ordem de criação
+      const ids = newLeads.filter(l => l.coluna === newColumn).map(l => l.id);
+      fetch('/api/crm-comercial/ordem-cards', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+      }).catch(err => console.error('Erro ao salvar a ordem dos cards:', err));
+    }
 
     if (originalColumnRef.current !== newColumn) {
       try {

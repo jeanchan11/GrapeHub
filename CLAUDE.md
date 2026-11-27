@@ -121,6 +121,17 @@ Fora da troca de propósito: formulários públicos e testes (DISC, Sabotadores)
   ou kanban grava o título antes em `crm_comercial_columns_legacy`; a antiga (`c7e4f656…`) foi
   reconstruída pelo caminho dos leads (origem `inferido`). Há outras 10 colunas apagadas no
   histórico sem título conhecido.
+- **Ordem dos cards no kanban do CRM** (26/11/2026): `crm_comercial_leads.ordem` (criada nesse dia). Antes não existia —
+  arrastar um card para cima/baixo só mudava a tela e o GET devolvia por `created_at DESC`. Hoje o fim do arraste manda a
+  coluna de destino inteira para `POST /api/crm-comercial/ordem-cards` (`src/routes/crm-ordem-cards.ts`) e o GET ordena
+  `(ordem IS NULL) DESC, ordem, created_at DESC`: lead novo (sem ordem) entra no topo.
+- **Lead descartado como lixo não conta como lead** (26/11/2026, pedido do Jean). Motivo de perda com
+  `crm_comercial_loss_reasons.conta_como_lead = FALSE` — hoje "Teste (concorrência)" (id 8) e "Número errado" (id 9) —
+  tira o lead de toda contagem: Métricas (leads, por dia, funil e origem de Pré-vendas), Metas, dashboard do superadmin,
+  gerentes de IA e o Marketing/Funil, que contam pelo `formulario`. O formulário não tem id do lead: liga ao CRM pelos 8
+  últimos dígitos do telefone ou pelo e-mail. Regra única em `src/routes/leads-validos.ts` (`sqlLeadConta`,
+  `sqlFormConta`) — contagem nova de lead tem de usar. Em novembro/26: formulário 86 → 78, CRM 80 → 69. Os motivos de
+  perda continuam listando esses leads (são perdas registradas). Sem tela para marcar outro motivo ainda: é a coluna.
 - **Lead que nasce numa coluna não gera movimentação.** O webhook do GrapeCRM cria o lead direto
   em "Reunião Marcada", sem registro de entrada. Contagem por coluna precisa tratar a coluna
   inicial (o `from_coluna` da 1ª movimentação, ou a atual) como entrada na data de criação —
@@ -165,6 +176,10 @@ Fora da troca de propósito: formulários públicos e testes (DISC, Sabotadores)
   (perfil com foto/telefone/bio, tema, menu recolhido, recepção, "Meu acesso" com as páginas liberadas, sair;
   administração só para superadmin). `Placeholders.tsx` (Notificações falsa + Configurações antigas) foi apagado.
 
+- **`dark:bg-dark-card` dava `position: relative` à força** (regra global no `index.html`, especificidade maior
+  que `.absolute`/`.fixed`). Com a troca de cores de 18/11/2026, dropdowns que viraram `dark:bg-dark-card` caíram no
+  fluxo no tema escuro — o menu de Resultado do popup de Projetos esticava os 4 cartões (19/11/2026; 38 elementos em 15
+  arquivos tinham a combinação). Hoje a regra exclui `.absolute`, `.fixed` e `.sticky`.
 - **`motion.div` anima valores de `style`.** Menu em portal posicionado via `style={{top,left}}`
   num `motion.div` entra deslizando da tela. Ponha `position/top/left/zIndex` numa `div` comum
   por fora e deixe só opacity/scale no `motion.div`.
@@ -199,6 +214,28 @@ Fora da troca de propósito: formulários públicos e testes (DISC, Sabotadores)
   gráficos do ano (Fechamentos e Valores por mês, recharts barra + linha) **ficam como estão** — o Jean gosta
   deles; só a moldura virou `Cartao`. Pré vendas, Marketing (`MarketingDashboard`, embutido) e Funil
   (`FunilCompleto`; o desenho do funil em si, `FunilVisual`, ficou igual) passaram para o mesmo módulo no mesmo dia.
+- **Cartões que ampliam no clique** (26/11/2026, Dashboard Comercial): `<AmpliarCartoes>` (em `graficos.tsx`) envolve
+  `CrmMetricas`; dentro dele todo `Cartao`/`CartaoKpi` abre o mesmo conteúdo num `Modal` grande ao clicar (os gráficos
+  são h-full e crescem sozinhos). Clique em botão, link, `tr` ou item clicável de gráfico (`data-sem-ampliar`) não abre.
+  Evento de dentro do portal sobe pelo React até o cartão — o handler ignora alvo fora do DOM do cartão.
+- **Aba Pré vendas saiu das Métricas** (26/11/2026, decisão do Jean: "não está fazendo sentido"). O código continua em
+  `CrmMetricas.tsx`, sem a entrada em `TABS`. Comparecimento, No-show, Motivos de perda e Origem dos leads foram para a aba
+  **Marketing**, por `GET /api/marketing-extras` (`src/routes/marketing-extras.ts`), que vale para todos os kanbans: na aba
+  antiga, perdas e origem procuravam o kanban "Pré-vendas" pelo nome — apagado em ~24/09 — e mostravam "sem dados".
+  Comparação com o período anterior de mesmo tamanho. Em 19–26/11: 5 marcadas, 0 realizadas, 4 no-show; 39 perdas
+  (Tentativas esgotadas 29); origem 28 Meta ads + 1 Indicação.
+- **Motivos de perda divididos pela reunião** (26/11/2026, Jean): aba **Vendas** = lead perdido que JÁ passou por
+  "Reunião Marcada" (entrou, saiu, nasceu nela ou está nela — `sqlPassouReuniao()` em `crm-reunioes.ts`, todos os kanbans,
+  inclui coluna apagada via `_legacy`); aba **Marketing** (`/api/marketing-extras`) = perdido ANTES dela. Como o lead do
+  formulário que agenda nasce direto em Reunião Marcada, a maioria das perdas cai em Vendas: novembro/26 = 56 Vendas
+  (Tentativas esgotadas 41) × 18 Marketing (Tentativas esgotadas 11, Sem budget 5).
+- **Funil do Comercial** (26/11/2026, aba Funil das Métricas, `FunilCompleto.tsx`): só 5 etapas — cliques, leads
+  qualificados (faturamento > R$ 10 mil), reuniões marcadas, realizadas, contratos — no desenho do "Billing flow" que o Jean
+  mandou (faixas em camadas afinando para a direita, pílula com o número, taxa em cima da divisória). Espessura em escala
+  **log** (3.799 cliques → 1 contrato some numa escala linear). `FunilVisual` segue só no Planejador. Cada taxa tem **meta**
+  editável no clique (`funil_metas`, `src/routes/funil-metas.ts`; edita superadmin/admin/gerente-comercial/diretor-*;
+  sem meta salva usa a do Planejador para comparecimento e fechamento) e cor: verde ≥ meta, amarelo ≥ 70% da meta,
+  vermelho abaixo — sempre com ícone e texto ("atingida/perto/longe"), nunca só a cor.
 - **Menu no estilo do MaternaHub** (18/11/2026, em teste — o Jean pode desistir): painel de vidro
   flutuante (`gh-vidro`, 14px de margem, 264/76 px), pílula do ativo que desliza entre páginas
   (`motion` `layoutId="gh-pilula"`, também na seção do modo recolhido) e brilhos roxos atrás
@@ -322,6 +359,19 @@ Não há CI. O processo é manual e tem uma pegadinha:
   as conversas da pessoa. As anotações entram no 2º bloco do system (depois do `cache_control`, para não quebrar o
   cache) — o assistente vê as de todos. Descartar com motivo na fila também vira anotação. O relatório do dia recebe o
   relatório anterior para dizer o que mudou. Aba Memória na página para ver, escrever e apagar.
+  **Operacional ganhou `investimento_por_head` e `churns`** (19/11/2026 — não sabia responder "quanto cada head tem sob
+  gestão" nem "quais os churns"). Investimento = mesma conta do card do Dashboard (campo `projects.investment` da página do
+  head; vazio → soma de `products.budget`), head = `menu_pages.manager_id` da página. Churn = tabela `churn` (`gestor` é
+  o nome COMPLETO, "Erick Guimarães Fernandes"; `LTV` = dias de casa; abr–jul/2026 têm saídas sem gestor). Em 19/11:
+  R$ 152.730/mês sob gestão (Neri 46.500, Vitor 42.430, José 32.300, Erick 31.500); 52 churns em 6 meses, 17 evitáveis.
+  **Acesso livre ao banco por área** (19/11/2026, pedido do Jean: "cada gerente acessa tudo o que cuida; o CEO, tudo"):
+  `ver_tabelas` + `consultar_banco` (SQL só leitura). Trava: só SELECT/WITH, `BEGIN READ ONLY` + timeout 20 s, e as
+  tabelas tocadas saem do `EXPLAIN (VERBOSE, FORMAT JSON)` — não do texto — conferidas contra `ACESSO[área]` em
+  `gerentes.ts`. Proibido para todos (CEO incluído): senhas/tokens (`passwords`, `project_tokens`, `app_secrets`,
+  `client_users`, configs com webhook/token, `zapsign_documentos`), backups, `pg_catalog`, `information_schema`,
+  `neon_auth` e qualquer função `pg_*`. `collaborators` (remuneração) só CEO e Financeiro. Tabela nova não entra
+  sozinha na área — adicione em `ACESSO` (o CEO já vê). `DICIONARIO` explica as tabelas principais. Custo: pergunta que
+  vai ao banco ≈ 43 mil tokens de entrada e 40 s (contra ~6 mil e 18 s sem banco). `MAX_VOLTAS` subiu para 14.
   **Aprovar ("Vou fazer") vira tarefa da própria página** (coluna direita: Decidir | Em andamento | Feitos), com
   responsável (`users.email`) e prazo (padrão: urgente +2 dias, semana +7, quando der +14). Status de
   `ia_para_decidir`: pendente → aprovado (= em andamento) → feito; descartado à parte. Nada é executado no sistema; os
@@ -736,6 +786,44 @@ Não há CI. O processo é manual e tem uma pegadinha:
   automáticas enviadas (com os erros) e próximas contas a pagar (14 dias). Saldo, curva e
   inadimplência NÃO entram — já estão no Fluxo de Caixa e em Contas a Receber.
 
+- **Organizar ações** (26/11/2026, botão na aba Ações e Nichos do Dashboard Operacional → `src/components/OrganizarAcoes.tsx`
+  + `src/routes/catalogo-acoes.ts`): nichos à esquerda (arrastar reordena), ações à direita (arrastar para um nicho move;
+  "Mover para…", renomear, juntar, apagar só sem uso). O produto do cliente se liga à ação **pelo nome**
+  (`LOWER(TRIM(products.name)) = LOWER(TRIM(product_catalog.name))`), então **renomear e juntar reescrevem
+  `products.name`** numa transação — log em `catalogo_acoes_log`. "Sem nicho" junta as ações do catálogo sem pasta e os
+  nomes de produto que não existem no catálogo (é o "Sem nicho definido" do dashboard). "Possíveis repetidas" casa nomes
+  iguais sem acento/espaço/ordem das palavras (em 26/11: Superendividamento × Super Endividamento; Professores - Piso
+  Salarial × Piso Salarial Professores). Alterar = superadmin, admin, diretor-*, gerente-*. Em 26/11: 6 ações sem nicho e
+  4 nomes fora do catálogo (Auxílio Doença - SC/RJ/RS, FGTS + FIV).
+- **Integrações › Claude** (27/11/2026, página `integracoes` na seção Grape, `src/pages/Integracoes.tsx` +
+  `src/routes/claude-conector.ts`; molde do `claude_conector.go` do GrapeCRM). O Claude entra como conector personalizado
+  (MCP por HTTP, JSON-RPC, sem SSE) em `POST /api/claude/mcp/<chave>` — rota em `PUBLIC_ROUTES`, quem autentica é a chave
+  (`ghc_…`; no banco só o sha256, `claude_chaves`). **Chave de projeto** (gera superadmin/admin/diretor-*/gerente-*): 5
+  ferramentas de um cliente só (ficha, histórico de reuniões/comentários/otimizações, anúncios da Meta via
+  `project_tokens.account_id` × `marketing.meta_insights`, evolução do resultado, NPS e risco). **Chave do sistema** (só
+  superadmin, e cai se o criador deixar de ser): `ver_tabelas`/`consultar_banco` dos Gerentes com acesso do CEO. Nada
+  escreve. Cada chamada em `claude_registro`. Funciona só em produção: o claude.ai não alcança `localhost`.
+  `optimizations.date` é TEXTO — filtre/ordene por `created_at`. `meetings.actions` vem com HTML (`&gt;`).
+  **Chave "consulta e anota"** (mesmo dia, pedido do Jean; `claude_chaves.pode_anotar`, só de projeto, gera quem gera
+  chave de projeto e cai para consulta se o criador perder o papel): `registrar_reuniao` (HTML no formato do editor),
+  `comentar`, `anotar_otimizacao`, `mudar_produto` (resultado/status/verba/veiculação/pagamento + nota "Mudança de Status"
+  como a tela, e recalcula Gargalo/Rodando do projeto) e `mudar_resultado_projeto`. Autor = "Claude (via <criador>)",
+  `optimizations.role = 'claude'`. Cada escrita grava `criou`/`antes` em `claude_registro`; **Desfazer** na aba Integrações
+  (`POST /api/integracoes/claude/registro/:id/desfazer`) apaga o criado e devolve o antes. Testado num projeto real: tudo
+  desfeito, estado idêntico. **`optimizations.images` é `text[]`**, não JSON (`'{}'`, não `'[]'`).
+  **O salvamento em lote dos projetos (`POST /api/projects`) não apaga mais nada** (27/11/2026). Antes ele apagava todo
+  produto e toda nota de otimização "que não veio na requisição": uma tela aberta antes de outra pessoa criar algo apagava
+  o que ela criou no próximo salvamento, sem aviso (não há registro para medir quantas vezes aconteceu). Hoje: produto sai
+  só por `DELETE /api/products/:id` (a lixeira já usava) e nota só por `DELETE /api/optimizations/:id`
+  (`src/routes/notas-otimizacao.ts`, chamado pelas lixeiras de `ProjectsModule` e `DashboardOperacional`). Quem montar
+  outra tela que apaga produto/nota tirando do array e salvando o projeto precisa chamar a rota de exclusão.
+- **Roadmap IA** (19/11/2026, página `roadmap-ia` no Hub Operacional, template `roadmap-ia` → `src/pages/RoadmapIA.tsx` +
+  `src/routes/roadmap-ia.ts`): acompanha as IAs de fechamento do CRM da Grape. Quadro por etapa (ideia → desenvolvimento →
+  testes → no ar, + pausada; arrastar muda a etapa — `@dnd-kit/core`), popup com Visão geral, Testes e Histórico. Tabelas
+  `roadmap_ia` (isolada por `page_id`), `roadmap_ia_testes` (resultado aprovado|parcial|reprovado, nota 0–10) e
+  `roadmap_ia_eventos` (gravado sozinho: criação, etapa, progresso, responsável, prazo, teste, anotação). Ir para "No ar"
+  põe 100%. Qualquer logado cria e edita; apagar IA ou teste = quem criou, admin ou superadmin. O Operacional e o Comercial
+  (gerentes de IA) leem essas tabelas.
 - **Central de Treinamentos** (`src/pages/Cursos.tsx`, `src/routes/cursos.ts`): curso → módulos
   → aulas em vídeo, com progresso por colaborador. O progresso é gravado pelo **e-mail do
   token**, nunca pelo corpo da requisição, e só conta avanço contínuo de reprodução (arrastar a

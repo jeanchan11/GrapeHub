@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import SplitHeadline from '../components/SplitHeadline';
-import { Cartao, CartaoKpi, DivisaoDoKpi, LinhaComBolinha, LinhasNoTempo, ListaDeBarras } from '../components/graficos';
+import { Anel, Cartao, CartaoKpi, DivisaoDoKpi, LinhaComBolinha, LinhasNoTempo, ListaDeBarras } from '../components/graficos';
 import {
   BarChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   ComposedChart, PieChart, Pie, Cell, AreaChart, Area
@@ -307,12 +307,19 @@ export default function MarketingDashboard({ embutido = false, range: rangeExter
   const [loading, setLoading]   = useState(true);
   const [spinning, setSpinning] = useState(false);
   const [error, setError]       = useState<string | null>(null);
+  // Comparecimento, no-show, motivos de perda e origem — vieram da antiga aba Pré vendas (26/11/2026)
+  const [extras, setExtras] = useState<{
+    atual: { marcadas: number; realizadas: number; noshow: number; reagendadas: number };
+    anterior: { marcadas: number; realizadas: number; noshow: number; reagendadas: number };
+    perdas: { motivo: string; total: number }[]; origens: { origem: string; total: number }[];
+  } | null>(null);
 
   const fetchData = useCallback(async (r: DateRange, silent = false) => {
     if (!silent) setLoading(true);
     setSpinning(true);
     setError(null);
     try {
+      fetch(`/api/marketing-extras?start=${r.start}&end=${r.end}`).then(x => (x.ok ? x.json() : null)).then(setExtras).catch(() => setExtras(null));
       const res = await fetch(`/api/marketing-dashboard?start=${r.start}&end=${r.end}`);
       if (!res.ok) throw new Error((await res.json()).error || 'Erro ao carregar dados');
       setData(await res.json());
@@ -347,6 +354,7 @@ export default function MarketingDashboard({ embutido = false, range: rangeExter
 
   const dailySpend = (data?.daily_spend || []).map(d => ({ ...d, day: getDay(d.date) }));
   const dailyLeads = (data?.daily_leads || []).map(d => ({ ...d, day: getDay(d.date) }));
+  const leadsAcima10k = dailyLeads.reduce((s, d) => s + (Number((d as any).acima_10k) || 0), 0);
   const campanhas  = data?.campaigns || [];
   const nichos     = data?.nichos || [];
 
@@ -388,18 +396,28 @@ export default function MarketingDashboard({ embutido = false, range: rangeExter
         <div className="px-6 md:px-8 pb-10 space-y-5">
 
           {/* ── Indicadores (desenho do Dashboard Operacional) ─────────── */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-4">
             <CartaoKpi
               titulo="Investimento"
               pilula={dailySpend.length ? `${fmtCurrency(valSpend / dailySpend.length)}/dia` : undefined}
               valor={fmtCurrency(valSpend)}
+              apoio={`${fmtInt(valLeads)} leads no período`}
+            />
+            {/* Qualificado = faturamento acima de R$ 10 mil no formulário (mesma regra da linha roxa de Leads por dia) */}
+            <CartaoKpi
+              titulo="CPL qualificado"
+              pilula={`${fmtInt(leadsAcima10k)} leads > R$ 10 mil`}
+              valor={leadsAcima10k > 0 ? fmtCurrency(valSpend / leadsAcima10k) : '—'}
               apoio={`Custo por lead: ${fmtCurrency(valLeads > 0 ? valSpend / valLeads : 0)}`}
             />
             <CartaoKpi
               titulo="Reuniões marcadas"
               pilula={`${pct(valReuniMarcadas, valLeads)} dos leads`}
               valor={fmtInt(valReuniMarcadas)}
-              apoio={`Custo por marcada: ${fmtCurrency(valReuniMarcadas > 0 ? valSpend / valReuniMarcadas : 0)}`}
+              apoio={<>
+                <div className="truncate">Custo por marcada: {valReuniMarcadas > 0 ? fmtCurrency(valSpend / valReuniMarcadas) : '—'}</div>
+                <div className="truncate">Custo por realizada: {valReuniRealizadas > 0 ? fmtCurrency(valSpend / valReuniRealizadas) : '—'}</div>
+              </>}
               visual={<DivisaoDoKpi partes={[
                 { rotulo: 'Realizadas', valor: valReuniRealizadas, cor: '#10b981' },
                 { rotulo: 'Não realizadas', valor: Math.max(0, valReuniMarcadas - valReuniRealizadas), cor: 'rgb(var(--accent-color) / .3)' },
@@ -432,12 +450,58 @@ export default function MarketingDashboard({ embutido = false, range: rangeExter
                 ? <LinhasNoTempo id="mk-gasto" series={[{ rotulo: 'Gasto', cor: 'rgb(var(--accent-color))', valores: dailySpend.map(d => Number(d.spend) || 0) }]} rotulos={dailySpend.map(d => d.day)} formato={v => `R$ ${Math.round(v).toLocaleString('pt-BR')}`} suave={1} />
                 : <p className="py-10 text-center text-sm text-slate-500">Sem dados</p>}
             </Cartao>
-            <Cartao titulo="Leads por dia" legenda={`${fmtInt(valLeads)} leads no período`}>
+            <Cartao titulo="Leads por dia" legenda={`${fmtInt(valLeads)} leads no período · ${fmtInt(leadsAcima10k)} faturam acima de R$ 10 mil (${pct(leadsAcima10k, valLeads)})`}>
               {dailyLeads.length > 1
-                ? <LinhasNoTempo id="mk-leads" series={[{ rotulo: 'Leads', cor: '#10b981', valores: dailyLeads.map(d => Number(d.leads) || 0) }]} rotulos={dailyLeads.map(d => d.day)} formato={v => String(Math.round(v))} suave={1} />
+                ? <LinhasNoTempo id="mk-leads" series={[
+                    { rotulo: 'Leads', cor: '#10b981', valores: dailyLeads.map(d => Number(d.leads) || 0) },
+                    { rotulo: 'Acima de R$ 10 mil', cor: 'rgb(var(--accent-color))', valores: dailyLeads.map(d => Number((d as any).acima_10k) || 0) },
+                  ]} rotulos={dailyLeads.map(d => d.day)} formato={v => String(Math.round(v))} suave={1} />
                 : <p className="py-10 text-center text-sm text-slate-500">Sem dados</p>}
             </Cartao>
           </div>
+
+          {/* ── Comparecimento, no-show, motivos de perda e origem (vieram da aba Pré vendas) ── */}
+          {extras && (() => {
+            const a = extras.atual, p = extras.anterior;
+            const totalPerdas = extras.perdas.reduce((s2, r) => s2 + r.total, 0);
+            const totalOrigem = extras.origens.reduce((s2, r) => s2 + r.total, 0);
+            return (<>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <CartaoKpi
+                  titulo="Comparecimento"
+                  pilula={`${fmtInt(a.realizadas)} realizadas`}
+                  valor={pct(a.realizadas, a.marcadas)}
+                  apoio={`${fmtInt(a.realizadas)} de ${fmtInt(a.marcadas)} marcadas · período anterior: ${pct(p.realizadas, p.marcadas)}`}
+                />
+                <CartaoKpi
+                  titulo="No-show"
+                  pilula={`${fmtInt(a.reagendadas)} reagendadas`}
+                  alerta={a.marcadas > 0 && a.noshow / a.marcadas >= 0.3}
+                  valor={fmtInt(a.noshow)}
+                  apoio={`${pct(a.noshow, a.marcadas)} das marcadas · período anterior: ${fmtInt(p.noshow)}`}
+                />
+              </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <Cartao titulo="Motivos de perda" legenda={`Leads perdidos — ${rangeLabel}`}>
+                  {totalPerdas === 0 ? <p className="py-10 text-center text-sm text-slate-500">Nenhuma perda neste período</p> : (
+                    <Anel
+                      centro={totalPerdas}
+                      legendaDoCentro={totalPerdas === 1 ? 'perda' : 'perdas'}
+                      segmentos={extras.perdas.map((r, i) => ({ rotulo: r.motivo, valor: r.total, cor: ['#f43f5e', '#fb7185', '#e11d48', '#fda4af', '#be123c', '#fecdd3'][i % 6] }))}
+                    />
+                  )}
+                </Cartao>
+                <Cartao titulo="Origem dos leads" legenda={`De onde vieram os leads do CRM — ${rangeLabel}`}>
+                  {totalOrigem === 0 ? <p className="py-10 text-center text-sm text-slate-500">Sem leads no período</p> : (
+                    <ListaDeBarras
+                      itens={extras.origens.map(o => ({ rotulo: o.origem, valor: o.total, cor: '#10b981' }))}
+                      detalhe={it => pct(it.valor, totalOrigem)}
+                    />
+                  )}
+                </Cartao>
+              </div>
+            </>);
+          })()}
 
           {/* ── Tráfego + Leads por nicho ──────────────────────────────── */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">

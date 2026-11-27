@@ -57,6 +57,8 @@ import MinhaEquipePage from './src/pages/MinhaEquipePage';
 import SuperAdminDashboard from './src/pages/SuperAdminDashboard';
 import PainelFinanceiro from './src/pages/PainelFinanceiro';
 import Gerentes from './src/pages/Gerentes';
+import RoadmapIA from './src/pages/RoadmapIA';
+import Integracoes from './src/pages/Integracoes';
 
 import MeetingNotes from './src/pages/MeetingNotes';
 import PlanejamentoCrescimento from './src/pages/PlanejamentoCrescimento';
@@ -459,6 +461,10 @@ const AppContent: React.FC = () => {
         return <Estudio />;
       case 'implementacao-ia':
         return <ImplementacaoIA />;
+      case 'integracoes':
+        return <Integracoes key={activePage} pageLabel={findPageLabel(menu, activePage)} />;
+      case 'roadmap-ia':
+        return <RoadmapIA key={activePage} activePage={activePage} pageLabel={findPageLabel(menu, activePage)} />;
       case 'visual-hub':
         return <VisualHub />;
       case 'bolao':

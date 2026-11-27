@@ -79,3 +79,15 @@ export function sqlReunioesMarcadas(ini?: string, fim?: string): string {
     )
     SELECT COUNT(DISTINCT lead_id)::int AS marcadas FROM entradas ${periodo}`;
 }
+
+/**
+ * Condição SQL: o lead já passou pela coluna "Reunião Marcada" (entrou, saiu, nasceu nela ou está nela).
+ * Separa as perdas (26/11/2026, Jean): perdeu DEPOIS de marcar reunião = Vendas; ANTES = Marketing.
+ * `a` = alias da tabela crm_comercial_leads.
+ */
+export function sqlPassouReuniao(a = 'l'): string {
+  return `(EXISTS (SELECT 1 FROM crm_comercial_history hr
+                  WHERE hr.lead_id = ${a}.id
+                    AND (hr.to_coluna IN (${COLUNAS_RM}) OR hr.from_coluna IN (${COLUNAS_RM})))
+           OR ${a}.coluna::text IN (${COLUNAS_RM}))`;
+}

@@ -519,6 +519,11 @@ export default function DashboardOperacional({ activePage = '', subsessionId: su
     if (!(await confirmDialog({ message: 'Tem certeza que deseja excluir esta nota?', danger: true }))) return;
     const project = projects.find(p => p.id === projectId);
     if (!project) return;
+    // Apaga no banco pelo caminho próprio — o salvamento do projeto não apaga mais notas (27/11/2026)
+    try {
+      const r = await fetch(`/api/optimizations/${encodeURIComponent(optId)}`, { method: 'DELETE' });
+      if (!r.ok && r.status !== 404) return;
+    } catch { return; }
     
     const updatedProject = {
       ...project,

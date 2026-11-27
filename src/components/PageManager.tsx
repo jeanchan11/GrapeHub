@@ -438,6 +438,8 @@ const templates = (() => {
     { id: 'dashboard-head', label: 'Dashboard Head' },
     { id: 'diferenciais', label: 'Diferenciais' },
     { id: 'implementacao-ia', label: 'Implementação IA' },
+    { id: 'roadmap-ia', label: 'Roadmap IA' },
+    { id: 'integracoes', label: 'Integrações (Claude)' },
     { id: 'kpis-squad', label: 'KPIs Squad' },
     { id: 'lista', label: 'Lista' },
     { id: 'task-templates', label: 'Modelos de Tarefas' },

@@ -15,7 +15,7 @@ import { CarregandoBloco } from '../components/LoadingSpinner';
 import MarketingDashboard from './MarketingDashboard';
 import FunilCompleto from '../components/FunilCompleto';
 import FechamentoPopup from '../components/FechamentoPopup';
-import { Anel, Cartao, CartaoKpi, DivisaoDoKpi, LinhaComBolinha, LinhaDoKpi, LinhasNoTempo, ListaDeBarras } from '../components/graficos';
+import { AmpliarCartoes, Anel, Cartao, CartaoKpi, DivisaoDoKpi, LinhaComBolinha, LinhaDoKpi, LinhasNoTempo, ListaDeBarras } from '../components/graficos';
 import { dataDoBanco } from '../lib/dataBanco';
 
 const MESES       = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
@@ -450,12 +450,14 @@ export default function CrmMetricas() {
 
   const TABS = [
     { id: 'vendas' as const, label: 'Vendas', Icone: DollarSign },
-    { id: 'pre-vendas' as const, label: 'Pré vendas', Icone: PhoneCall },
+    // Pré vendas saiu em 26/11/2026 (decisão do Jean); os cartões bons foram para a aba Marketing.
+    // O código da aba ficou abaixo, sem porta de entrada.
     { id: 'marketing' as const, label: 'Marketing', Icone: Megaphone },
     { id: 'funil' as const, label: 'Funil', Icone: Filter },
   ];
 
   return (
+    <AmpliarCartoes>
     <div className="min-h-screen bg-dark-bg transition-colors duration-300">
 
       {/* ── Header ───────────────────────────────────────────────────────── */}
@@ -895,5 +897,6 @@ export default function CrmMetricas() {
         />
       )}
     </div>
+    </AmpliarCartoes>
   );
 }

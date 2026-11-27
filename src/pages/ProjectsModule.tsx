@@ -41,6 +41,7 @@ import RichTextEditor from '../components/RichTextEditor';
 import MediaLightbox, { LbFile } from '../components/MediaLightbox';
 import { toast } from '@/src/lib/toast';
 import { confirmDialog } from '@/src/lib/confirm';
+import { ClaudeDoProjeto } from './Integracoes';
 
 // ── Animated KPI Count Up ─────────────────────────────────
 const KpiCountUp = ({ value, className = '' }: { value: string; className?: string }) => {
@@ -587,7 +588,7 @@ const ProjectsModule: React.FC<Props> = ({ activePage, modalOnly, pageLabel }) =
   const [isProjectModalOpen, setIsProjectModalOpen] = useState(false);
   // O popup do produto tinha a aba KPIs; saiu em 06/10/2026 junto com "Adicionar Métricas".
   const activeProductTab = 'resultado' as const;
-  const [activeProjectTab, setActiveProjectTab] = useState<'resultado' | 'reunioes' | 'criativos' | 'comentarios' | 'nps' | 'tokens' | 'churn'>('resultado');
+  const [activeProjectTab, setActiveProjectTab] = useState<'resultado' | 'reunioes' | 'criativos' | 'comentarios' | 'nps' | 'tokens' | 'churn' | 'integracoes'>('resultado');
   // Menu "..." que agrupa as abas Formulários, Tokens e Portal
   // Só gestão gerencia o acesso do cliente ao portal.
   const [npsResponses, setNpsResponses] = useState<any[]>([]);
@@ -1999,7 +2000,12 @@ const ProjectsModule: React.FC<Props> = ({ activePage, modalOnly, pageLabel }) =
   const handleDeleteNote = async (noteId: string) => {
     if (!selectedProduct) return;
     if (!(await confirmDialog({ message: "Tem certeza que deseja apagar esta nota?", danger: true }))) return;
-    
+    // Apaga no banco pelo caminho próprio — o salvamento do projeto não apaga mais notas (27/11/2026)
+    try {
+      const r = await fetch(`/api/optimizations/${encodeURIComponent(noteId)}`, { method: 'DELETE' });
+      if (!r.ok && r.status !== 404) { toast.error('Não foi possível apagar a nota.'); return; }
+    } catch { toast.error('Não foi possível apagar a nota.'); return; }
+
     const updatedProduct = {
       ...selectedProduct,
       optimizations: selectedProduct.optimizations?.filter(opt => opt.id !== noteId)
@@ -4347,9 +4353,9 @@ const ProjectsModule: React.FC<Props> = ({ activePage, modalOnly, pageLabel }) =
           <Abas
             variante="segmentado"
             className="mb-6 shrink-0"
-            abas={(['resultado', 'reunioes', 'comentarios', 'criativos', 'nps', 'churn', 'tokens'] as const).map(tab => ({
+            abas={(['resultado', 'reunioes', 'comentarios', 'criativos', 'nps', 'churn', 'tokens', 'integracoes'] as const).map(tab => ({
               id: tab,
-              rotulo: tab === 'resultado' ? 'Resumo' : tab === 'reunioes' ? 'Reuniões' : tab === 'criativos' ? 'Criativos' : tab === 'comentarios' ? 'Comentários' : tab === 'nps' ? 'NPS' : tab === 'tokens' ? 'Tokens' : 'Risco de Churn',
+              rotulo: tab === 'resultado' ? 'Resumo' : tab === 'reunioes' ? 'Reuniões' : tab === 'criativos' ? 'Criativos' : tab === 'comentarios' ? 'Comentários' : tab === 'nps' ? 'NPS' : tab === 'tokens' ? 'Tokens' : tab === 'integracoes' ? 'Integrações' : 'Risco de Churn',
             }))}
             ativa={activeProjectTab as any}
             onChange={(tab) => setActiveProjectTab(tab as any)}
@@ -5320,6 +5326,11 @@ const ProjectsModule: React.FC<Props> = ({ activePage, modalOnly, pageLabel }) =
                     </div>
                   );
                 })()}
+
+                {/* Integrações (27/11/2026): conector do Claude preso a este projeto — Integracoes.tsx */}
+                {activeProjectTab === 'integracoes' && (
+                  <ClaudeDoProjeto projectId={String(selectedProject.id)} projectName={selectedProject.partner || 'projeto'} />
+                )}
 
                 {activeProjectTab === 'tokens' && (
                   <div className="space-y-4">

@@ -1,6 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { Anel, BarrasPorCategoria, Cartao, CartaoKpi, DivisaoDoKpi, ListaDeBarras } from '../components/graficos';
 import { CarregandoBloco } from '../components/LoadingSpinner';
+import OrganizarAcoes from '../components/OrganizarAcoes';
+import { designSystem } from '../design-system';
+import { FolderCog } from 'lucide-react';
 
 // ─── Aba Ações e Nichos ───────────────────────────────────────────────────────
 // Cruza o catálogo de ações (e suas pastas/nichos) com o que os parceiros de fato
@@ -73,6 +76,9 @@ export default function OperacionalTab() {
   const [aberto, setAberto] = useState<string | null>(null);
   const [acaoAberta, setAcaoAberta] = useState<string | null>(null);
 
+  const [organizando, setOrganizando] = useState(false);
+  const [versao, setVersao] = useState(0); // sobe quando o catálogo é reorganizado → recarrega sem spinner
+
   useEffect(() => {
     let vivo = true;
     fetch('/api/playbook-acoes/operacional')
@@ -81,7 +87,7 @@ export default function OperacionalTab() {
       .catch(e => vivo && setErro(e.message))
       .finally(() => vivo && setCarregando(false));
     return () => { vivo = false; };
-  }, []);
+  }, [versao]);
 
   if (carregando) return <CarregandoBloco className="py-20" />;
   if (erro) return <div className="py-20 text-center text-sm text-rose-500">{erro}</div>;
@@ -115,8 +121,22 @@ export default function OperacionalTab() {
     .filter(n => n.pctPositivo !== null)
     .sort((a, b) => (b.pctPositivo! - a.pctPositivo!) || b.julgados - a.julgados);
 
+  const semNicho = nichos.find(n => n.semPasta);
   return (
     <div className="space-y-5">
+      {/* ── Organizar o catálogo (nichos e ações) ── */}
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {semNicho && semNicho.produtos > 0 && (
+          <span className="text-[12.5px] text-amber-600 dark:text-amber-400">
+            {semNicho.produtos} produto{semNicho.produtos > 1 ? 's' : ''} sem nicho definido
+          </span>
+        )}
+        <button className={designSystem.button.secundario} onClick={() => setOrganizando(true)}>
+          <FolderCog size={16} /> Organizar ações
+        </button>
+      </div>
+      <OrganizarAcoes aberto={organizando} onClose={() => setOrganizando(false)} onMudou={() => setVersao(v => v + 1)} />
+
       {/* ── Indicadores ── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <CartaoKpi

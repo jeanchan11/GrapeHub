@@ -99,6 +99,10 @@
         html.dark .dark\:bg-dark-card, html.dark .dark\:bg-dark-input, html.dark .dark\:bg-dark-sidebar {
             border-color: rgba(255, 255, 255, 0.05) !important;
             box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+        }
+        /* position: relative só em quem não é menu/popup posicionado — antes valia para todos e,
+           com especificidade maior que .absolute/.fixed, prendia dropdowns no fluxo (19/11/2026) */
+        html.dark :is(.dark\:bg-dark-card, .dark\:bg-dark-input, .dark\:bg-dark-sidebar):not(.absolute):not(.fixed):not(.sticky) {
             position: relative;
         }
 
@@ -683,7 +687,7 @@
         window.FIREBASE_STORAGE_BUCKET = "gen-lang-client-0097262182.firebasestorage.app";
         window.FIREBASE_FIRESTORE_DATABASE_ID = "(default)";
     </script>
-  <script type="module" crossorigin src="/assets/index-CVfaX5b-.js"></script>
+  <script type="module" crossorigin src="/assets/index-23TMDM_o.js"></script>
   <link rel="stylesheet" crossorigin href="/assets/index-CvZKw5J_.css">
 </head>
 <body>

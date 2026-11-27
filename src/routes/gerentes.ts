@@ -21,9 +21,10 @@ import type { Express } from 'express';
 import type { Pool } from 'pg';
 import Anthropic from '@anthropic-ai/sdk';
 import { sqlReunioesMarcadas } from './crm-reunioes';
+import { sqlLeadConta } from './leads-validos';
 
 const MODELO = 'claude-opus-5-5';
-const MAX_VOLTAS = 8;
+const MAX_VOLTAS = 14;
 
 type Area = 'assistente' | 'financeiro' | 'comercial' | 'operacional' | 'marketing';
 
@@ -50,6 +51,105 @@ async function saldoAtual(pool: Pool) {
       ORDER BY transaction_date DESC, id DESC LIMIT 1`)).rows[0];
   return { saldo: n(r?.balance), atualizado_em: r?.dia || null };
 }
+
+
+// ── Acesso livre ao banco (19/11/2026) ─────────────────────────────────────────
+// Pedido do Jean: "cada gerente precisa ter acesso a tudo o que vai cuidar; o CEO a tudo".
+// As ferramentas prontas acima têm as regras de negócio; `consultar_banco` cobre o resto.
+// Segurança: só SELECT/WITH, numa transação READ ONLY com timeout, e as tabelas que a consulta
+// toca são lidas do plano do Postgres (EXPLAIN) — não do texto do SQL — e conferidas contra a
+// lista da área. Tabela de senha/token/segredo é proibida para todos, CEO incluído.
+
+const PROIBIDAS = new Set([
+  'public.passwords', 'public.app_secrets', 'public.project_tokens', 'public.project_form_tokens',
+  'public.client_users', 'public.crm_api4com_settings', 'public.crm_webhook_settings', 'public.fin_dispatch_config',
+  'public.meta_sync_config', 'public.alert_webhook_config', 'public.session', 'public.zapsign_documentos',
+]);
+const ehBackup = (t: string) => /(backup|_bak|_old|_demo)/.test(t);
+
+// Tabelas de leads de cliente (uma por cliente, vindas das campanhas deles)
+const LEADS_DE_CLIENTE = ['douglasgariglio', 'douglassilva', 'elidapontesauxiliodoenca', 'facebook',
+  'grazielelopessalariomaternidade', 'grazielesuper', 'guimaraesadvocacia', 'lorainebender', 'rodrigoteixeira',
+  'saraivavieiraadvocacia'];
+
+const BASICAS = ['clients', 'users', 'menu_pages', 'menu_sections', 'menu_subsessions', 'menu_subsubsessions',
+  'ibge_municipios', 'ibge_estados', 'product_catalog', 'product_catalog_folders'];
+
+const ACESSO: Record<Area, (t: string) => boolean> = {
+  assistente: () => true,
+  financeiro: t => {
+    const [sch, nm] = t.split('.');
+    if (sch === 'estudio') return ['video_jobs', 'audio_jobs', 'settings', 'quotas'].includes(nm);
+    if (sch !== 'public') return false;
+    return nm.startsWith('fin_') || BASICAS.includes(nm) || ['asaas_sync_log', 'churn', 'fechamentos', 'projects',
+      'products', 'collaborators', 'growth_base_anchor', 'growth_projections', 'growth_realized', 'crm_comments',
+      'retencao_columns', 'commercial_data'].includes(nm);
+  },
+  comercial: t => {
+    const [sch, nm] = t.split('.');
+    if (sch === 'marketing') return true;
+    if (sch !== 'public') return false;
+    return nm.startsWith('crm_comercial_') || BASICAS.includes(nm) || ['crm_metas', 'crm_pessoas', 'crm_empresas',
+      'crm_sequences', 'crm_sequence_steps', 'automations', 'automation_steps', 'automation_logs', 'fechamentos',
+      'fechamentos_log', 'fechamentos_removidos', 'formulario', 'closer_data', 'commercial_data', 'reunioes',
+      'calculadora_contratos_data', 'growth_base_anchor', 'growth_projections', 'growth_realized', 'churn',
+      'marketing_acoes', 'marketing_data', 'meta_account_cache'].includes(nm) || nm.startsWith('roadmap_ia');
+  },
+  marketing: t => {
+    const [sch, nm] = t.split('.');
+    if (sch === 'marketing') return true;
+    if (sch === 'estudio') return ['video_jobs', 'audio_jobs', 'avatars', 'voices', 'copy_types', 'ambiences'].includes(nm);
+    if (sch !== 'public') return false;
+    return BASICAS.includes(nm) || ['formulario', 'crm_comercial_leads', 'crm_comercial_history', 'crm_comercial_columns',
+      'crm_comercial_columns_legacy', 'crm_comercial_kanbans', 'crm_comercial_loss_reasons', 'crm_comercial_meetings',
+      'fechamentos', 'reunioes', 'marketing_acoes', 'marketing_data', 'commercial_data', 'onboarding_tasks',
+      'lista_page_settings', 'lista_status_groups', 'growth_base_anchor', 'growth_projections', 'growth_realized',
+      'visual_hub_files', 'visual_hub_settings', 'visual_hub_status_groups', 'meta_thumb_cache', 'meta_account_cache'].includes(nm);
+  },
+  operacional: t => {
+    const [sch, nm] = t.split('.');
+    if (sch === 'marketing') return true;
+    if (sch === 'estudio') return ['video_jobs', 'audio_jobs'].includes(nm);
+    if (sch !== 'public') return false;
+    return BASICAS.includes(nm) || LEADS_DE_CLIENTE.includes(nm) || nm.startsWith('onboarding_') || nm.startsWith('task_')
+      || nm.startsWith('to_do_staff') || nm.startsWith('playbook_acoes') || nm.startsWith('meeting_notes')
+      || nm.startsWith('crm_checklist') || nm.startsWith('churn') || nm.startsWith('visual_hub_') || [
+        'projects', 'products', 'optimizations', 'project_result_snapshots', 'project_comments', 'project_requests',
+        'crm_comments', 'crm_exit_data', 'retencao_columns', 'meetings', 'nps_responses', 'gestor_data', 'head_data',
+        'todos', 'todo_sections', 'todo_gestor_group_order', 'briefings', 'meta_account_cache', 'meta_account_alert_state',
+        'meta_thumb_cache', 'projetos_alerta_saldo', 'fin_subscriptions', 'fin_people', 'fechamentos', 'ia_status_groups',
+        'lista_page_settings', 'lista_status_groups'].includes(nm) || nm.startsWith('roadmap_ia');
+  },
+};
+const ESQUEMAS = ['public', 'marketing', 'estudio', 'bolao']; // pg_catalog/information_schema/neon_auth nunca
+const podeLer = (g: Area, t: string) => ESQUEMAS.includes(t.split('.')[0]) && !PROIBIDAS.has(t) && !ehBackup(t) && ACESSO[g](t);
+
+// Dicionário das tabelas principais — o que o nome das colunas não conta.
+const DICIONARIO: Record<string, string> = {
+  'public.clients': 'Clientes (id é TEXT). status "Ativo…" = ativo. tags é TEXT com JSON ("[\\"quarentena\\"]" = em risco, fora do faturamento previsível). crm_status = etapa no quadro de Retenção (join retencao_columns.id → title). aviso_previo_date = deu aviso. manager_id/squad = quem cuida. fin_subscription_id → fin_subscriptions (valor da mensalidade).',
+  'public.projects': 'Projetos = clientes em gestão de tráfego. page_id = página do head (menu_pages.id; o head é menu_pages.manager_id → users.id). responsible é texto livre. project_result: RESULTADO BOM | RESULTADO OK | RESULTADO RUIM | TESTANDO | CAMPANHA PAUSADA. investment = verba mensal de anúncio do cliente em texto ("R$ 1.200").',
+  'public.products': 'Produtos/campanhas de cada projeto (project_id). budget = verba em texto. status, project_result por produto.',
+  'public.optimizations': 'Otimizações registradas nos produtos (product_id → products). date = quando. author = gestor.',
+  'public.project_result_snapshots': 'Foto diária de cada projeto (snapshot_date): resultado, investimento, page_id, responsible. Serve para evolução no tempo.',
+  'public.churn': 'Saídas de clientes. day = entrada, day_exit = saída, gestor = nome COMPLETO do head, "Evitavel - inevitavel", "Motivo de saída" (vários separados por vírgula), "LTV" = dias de casa (texto). Colunas com espaço/maiúscula precisam de aspas duplas.',
+  'public.churn_risk_snapshots': 'Fotos do risco de churn calculado por cliente ao longo do tempo.',
+  'public.crm_comments': 'Histórico único do cliente (client_id = clients.id): cobrança, contato, mudança de status, saída. type + meta JSONB.',
+  'public.meetings': 'Reuniões com clientes (project_id → projects).',
+  'public.nps_responses': 'Respostas da pesquisa de satisfação dos clientes (project_id → projects). Notas de 1 a 5 por quesito (não é a escala 0–10 do NPS clássico).',
+  'public.crm_comercial_leads': 'Leads do CRM comercial. coluna = id da etapa (join crm_comercial_columns.id → title). responsavel_id = users.id (texto). is_lost/loss_reason_id. utm_* = anúncio de origem. created_at = entrada.',
+  'public.crm_comercial_history': 'Movimentação de leads entre colunas (from_coluna/to_coluna, data). Lead que nasce numa coluna não gera movimentação.',
+  'public.fechamentos': 'Vendas fechadas. day = data. "Valor" é texto em reais. "INDICAÇÃO / CAMPANHA" = origem. Sem id do lead: liga pelo nome (lead_nome).',
+  'public.formulario': 'Leads do formulário da LP da Grape (day, utm_*).',
+  'public.reunioes': 'Planilha diária antiga de reuniões (marcadas, no-show, realizadas).',
+  'public.fin_movements_asaas': 'Extrato. type 1 = entrada, -1 = saída; value sempre positivo. account: asaas | sicredi | asaas_cartao. Competência: conta asaas por transaction_date; cartões por billing_month (mês em que a fatura é paga). custom_category_id → fin_categories (código 01 receita, 02/04/05 despesa, 99 transferência). Ignore is_reversed_pair e is_anticipation_pair.',
+  'public.fin_receivables': 'Cobranças do Asaas. status PENDING/OVERDUE/RECEIVED/CONFIRMED. payment_date no cartão = dia em que o dinheiro cai; data em que o cliente pagou = COALESCE(client_payment_date, raw_json->>\'clientPaymentDate\', payment_date).',
+  'public.fin_subscriptions': 'Assinaturas (mensalidades) do Asaas: value, status ACTIVE, next_due_date. customer_id → fin_people.',
+  'public.fin_dfc_historico': 'DFC importado do Marvee (jan–jun/2026) — use para esses meses em vez dos lançamentos.',
+  'public.collaborators': 'Equipe: cargo, status, remuneração, data de entrada/saída. linked_user_id → users.id.',
+  'marketing.meta_insights': 'Insights diários da Meta das contas dos CLIENTES (gasto, impressões, cliques, leads por dia e conta).',
+  'public.roadmap_ia': 'Roadmap das IAs de fechamento do CRM: status ideia|desenvolvimento|testes|no_ar|pausada, progresso %, responsável, prazo. Testes em roadmap_ia_testes (resultado aprovado|parcial|reprovado, nota 0–10); histórico em roadmap_ia_eventos.',
+  'public.onboarding_tasks': 'Tarefas de onboarding/listas. type = lista-postagens são as postagens do Instagram (produto = perfil, due_date = dia).',
+};
 
 const FERRAMENTAS: Record<string, Ferramenta> = {
   // ── Financeiro ──
@@ -242,7 +342,7 @@ const FERRAMENTAS: Record<string, Ferramenta> = {
         pool.query(
           `SELECT COALESCE(NULLIF(origem, ''), 'sem origem') AS origem, COUNT(*)::int AS qtd
              FROM crm_comercial_leads
-            WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2
+            WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2 AND ${sqlLeadConta()}
             GROUP BY 1 ORDER BY 2 DESC`, [de, ate]),
         pool.query(sqlReunioesMarcadas('$1', '$2'), [de, ate]),
         pool.query(
@@ -418,7 +518,7 @@ const FERRAMENTAS: Record<string, Ferramenta> = {
         `SELECT COALESCE(NULLIF(${porAnuncio ? 'utm_creative' : 'utm_campaign'}, ''), '(sem UTM)') AS nome, COUNT(*)::int AS leads,
                 COUNT(*) FILTER (WHERE is_lost)::int AS perdidos
            FROM crm_comercial_leads
-          WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2
+          WHERE (created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $1 AND $2 AND ${sqlLeadConta()}
           GROUP BY 1`, [de, ate])).rows;
       const porChave = new Map<string, any>();
       for (const c of crm) porChave.set(chave(c.nome), c);
@@ -554,6 +654,218 @@ const FERRAMENTAS: Record<string, Ferramenta> = {
           WHERE COALESCE(aviso_previo_date, '') <> '' AND status ILIKE 'ativo%' ORDER BY aviso_previo_date`)).rows;
       const ativos = (await pool.query(`SELECT COUNT(*)::int AS qtd FROM clients WHERE status ILIKE 'ativo%'`)).rows[0].qtd;
       return { clientes_ativos: ativos, quarentena, quadro_retencao: etapas, aviso_previo: aviso };
+    },
+  },
+
+  investimento_por_head: {
+    areas: ['operacional', 'assistente'],
+    def: {
+      name: 'investimento_por_head',
+      description: 'Investimento sob gestão (verba mensal de anúncio dos clientes) por head — a mesma conta do card "Investimento sob gestão" do Dashboard de cada head: soma do campo investimento dos projetos da página do head (se vazio, soma a verba dos produtos). Traz também quantos projetos, o ticket médio de verba, os 5 maiores e a variação desde N dias atrás (fotos diárias da carteira).',
+      input_schema: {
+        type: 'object',
+        properties: { dias: { type: 'integer', description: 'Comparar com quantos dias atrás (padrão 30, máx. 180)' } },
+        additionalProperties: false,
+      },
+    },
+    run: async (pool, input) => {
+      const dias = limitar(input?.dias, 1, 180, 30);
+      // mesmo parse do Dashboard (DashboardOperacional.parseMoney): fica com dígitos e vírgula
+      const dinheiro = (v: any) => parseFloat(String(v ?? '').replace(/[^0-9,]/g, '').replace(',', '.')) || 0;
+      const heads = (await pool.query(
+        `SELECT mp.id AS page_id, mp.label AS pagina, COALESCE(u.name, mp.label) AS head
+           FROM menu_pages mp LEFT JOIN users u ON u.id::text = mp.manager_id::text
+          WHERE mp.id IN (SELECT DISTINCT page_id FROM projects WHERE page_id IS NOT NULL)`)).rows;
+      const projetos = (await pool.query(
+        `SELECT p.page_id, p.partner, p.investment,
+                (SELECT array_agg(pr.budget) FROM products pr WHERE pr.project_id = p.id) AS verbas
+           FROM projects p`)).rows;
+      const fotoAntiga = (await pool.query(
+        `WITH d AS (SELECT MIN(snapshot_date) AS dia FROM project_result_snapshots WHERE snapshot_date >= CURRENT_DATE - $1::int)
+         SELECT s.page_id, s.investment, to_char(d.dia, 'YYYY-MM-DD') AS dia
+           FROM project_result_snapshots s, d WHERE s.snapshot_date = d.dia`, [dias])).rows;
+      const valorDe = (inv: any, verbas: any[] | null) => {
+        let t = dinheiro(inv);
+        if (t <= 0 && verbas?.length) t = verbas.reduce((a, b) => a + dinheiro(b), 0);
+        return t;
+      };
+      const out = heads.map((h: any) => {
+        const meus = projetos.filter((p: any) => p.page_id === h.page_id)
+          .map((p: any) => ({ cliente: p.partner, verba: valorDe(p.investment, p.verbas) }));
+        const total = meus.reduce((a: number, p: any) => a + p.verba, 0);
+        const comVerba = meus.filter((p: any) => p.verba > 0);
+        const antes = fotoAntiga.filter((f: any) => f.page_id === h.page_id).reduce((a: number, f: any) => a + dinheiro(f.investment), 0);
+        return {
+          head: h.head, pagina: h.pagina, projetos: meus.length, sem_verba_cadastrada: meus.length - comVerba.length,
+          investimento_mensal: n(total), por_dia: n(total / 30), media_por_projeto: comVerba.length ? n(total / comVerba.length) : null,
+          maiores: [...meus].sort((a: any, b: any) => b.verba - a.verba).slice(0, 5),
+          [`investimento_${dias}d_atras`]: antes > 0 ? n(antes) : null,
+        };
+      }).sort((a: any, b: any) => b.investimento_mensal - a.investimento_mensal);
+      return {
+        total_operacao: n(out.reduce((a: number, h: any) => a + (h.investimento_mensal || 0), 0)),
+        foto_de_comparacao: fotoAntiga[0]?.dia || null,
+        heads: out,
+        obs: 'Verba mensal de anúncio que o cliente investe (não é o que a Grape fatura). Projeto sem investimento nem verba de produto conta 0.',
+      };
+    },
+  },
+
+  churns: {
+    areas: ['operacional', 'assistente', 'financeiro'],
+    def: {
+      name: 'churns',
+      description: 'Saídas de clientes (planilha de churn) no período: lista com cliente, data de saída, gestor, squad, se foi evitável, motivos e LTV (dias de casa), e os totais por mês, por gestor/head, por motivo e evitável × inevitável. Use para "quantos churns", "quem perdeu mais cliente", "por que estão saindo".',
+      input_schema: {
+        type: 'object',
+        properties: {
+          de: { type: 'string', description: 'AAAA-MM-DD (padrão: 6 meses atrás)' },
+          ate: { type: 'string', description: 'AAAA-MM-DD (padrão: hoje)' },
+          gestor: { type: 'string', description: 'Filtrar por parte do nome do gestor/head (opcional)' },
+        },
+        additionalProperties: false,
+      },
+    },
+    run: async (pool, input) => {
+      const ate = dataOk(input?.ate) ? input.ate : hojeSP();
+      const de = dataOk(input?.de) ? input.de
+        : (() => { const d = new Date(ate + 'T12:00:00'); d.setMonth(d.getMonth() - 6); return d.toISOString().slice(0, 10); })();
+      const params: any[] = [de, ate];
+      let filtro = '';
+      if (typeof input?.gestor === 'string' && input.gestor.trim()) { params.push(`%${input.gestor.trim()}%`); filtro = ` AND gestor ILIKE $3`; }
+      const rows = (await pool.query(
+        `SELECT "CLIENTE" AS cliente, to_char(day_exit, 'YYYY-MM-DD') AS saida, to_char(day, 'YYYY-MM-DD') AS entrada,
+                NULLIF(gestor, '') AS gestor, "SQUAD" AS squad, "Evitavel - inevitavel" AS tipo,
+                "Motivo de saída" AS motivos, NULLIF(regexp_replace(COALESCE("LTV", ''), '[^0-9]', '', 'g'), '')::int AS ltv_dias,
+                comments AS comentario
+           FROM churn WHERE day_exit BETWEEN $1::date AND $2::date${filtro}
+          ORDER BY day_exit DESC`, params)).rows;
+      const conta = (f: (r: any) => string[]) => {
+        const m: Record<string, number> = {};
+        for (const r of rows) for (const k of f(r)) m[k] = (m[k] || 0) + 1;
+        return Object.fromEntries(Object.entries(m).sort((a, b) => b[1] - a[1]));
+      };
+      const norm = (s: any) => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+      const ltvs = rows.map((r: any) => r.ltv_dias).filter((x: any) => x != null);
+      const ativos = (await pool.query(`SELECT COUNT(*)::int AS qtd FROM clients WHERE status ILIKE 'ativo%'`)).rows[0].qtd;
+      return {
+        periodo: { de, ate }, total: rows.length, clientes_ativos_hoje: ativos,
+        por_mes: conta(r => [r.saida.slice(0, 7)]),
+        por_gestor: conta(r => [r.gestor || '(sem gestor na planilha)']),
+        evitavel: rows.filter((r: any) => norm(r.tipo).includes('evitavel') && !norm(r.tipo).includes('inevitavel')).length,
+        inevitavel: rows.filter((r: any) => norm(r.tipo).includes('inevitavel')).length,
+        por_motivo: conta(r => String(r.motivos || 'sem motivo').split(',').map((x: string) => x.trim()).filter(Boolean)),
+        ltv_medio_dias: ltvs.length ? Math.round(ltvs.reduce((a: number, b: number) => a + b, 0) / ltvs.length) : null,
+        saidas: rows.slice(0, 60),
+        obs: 'O gestor vem da planilha de churn com nome completo (ex.: "Erick Guimarães Fernandes" = head Erick Guimarães). LTV é em dias de casa. Abr–jul/2026 têm saídas sem gestor preenchido.',
+      };
+    },
+  },
+
+  // ── Acesso livre (leitura) às tabelas da área ──
+  ver_tabelas: {
+    areas: ['assistente', 'financeiro', 'comercial', 'operacional', 'marketing'],
+    def: {
+      name: 'ver_tabelas',
+      description: 'Mostra as tabelas do banco que você pode consultar com consultar_banco. Sem parâmetro: lista todas (nome e nº aproximado de linhas). Com "tabelas": as colunas e tipos de cada uma, mais o que é preciso saber dela. Use antes de escrever SQL.',
+      input_schema: {
+        type: 'object',
+        properties: { tabelas: { type: 'array', items: { type: 'string' }, description: 'Nomes como "projects" ou "marketing.meta_insights" (opcional)' } },
+        additionalProperties: false,
+      },
+    },
+    run: async (pool, input, ctx) => {
+      const cols = (await pool.query(
+        `SELECT c.table_schema || '.' || c.table_name AS t, c.column_name AS col, c.data_type AS tipo
+           FROM information_schema.columns c JOIN information_schema.tables tb
+             ON tb.table_schema = c.table_schema AND tb.table_name = c.table_name AND tb.table_type = 'BASE TABLE'
+          WHERE c.table_schema IN ('public', 'marketing', 'estudio', 'bolao')
+          ORDER BY c.table_schema, c.table_name, c.ordinal_position`)).rows;
+      const minhas = new Map<string, { col: string; tipo: string }[]>();
+      for (const r of cols) if (podeLer(ctx.gerente, r.t)) { if (!minhas.has(r.t)) minhas.set(r.t, []); minhas.get(r.t)!.push({ col: r.col, tipo: r.tipo }); }
+      const pedidas: string[] = Array.isArray(input?.tabelas) ? input.tabelas.slice(0, 12) : [];
+      if (!pedidas.length) {
+        const tam = (await pool.query(
+          `SELECT n.nspname || '.' || c.relname AS t, GREATEST(c.reltuples, 0)::bigint AS linhas
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r'`)).rows;
+        const linhas = new Map(tam.map((r: any) => [r.t, Number(r.linhas)]));
+        return {
+          tabelas: [...minhas.keys()].map(t => ({ tabela: t.replace(/^public\./, ''), linhas_aprox: linhas.get(t) ?? null, ...(DICIONARIO[t] ? { sobre: DICIONARIO[t] } : {}) })),
+          obs: 'Peça as colunas com ver_tabelas({tabelas:[...]}) antes de escrever a consulta.',
+        };
+      }
+      return pedidas.map(nome => {
+        const t = nome.includes('.') ? nome : `public.${nome}`;
+        if (!minhas.has(t)) return { tabela: nome, erro: 'não existe ou não é da sua área' };
+        return { tabela: nome, sobre: DICIONARIO[t] || null, colunas: minhas.get(t) };
+      });
+    },
+  },
+
+  consultar_banco: {
+    areas: ['assistente', 'financeiro', 'comercial', 'operacional', 'marketing'],
+    def: {
+      name: 'consultar_banco',
+      description: 'Roda uma consulta SQL (PostgreSQL) SÓ DE LEITURA nas tabelas da sua área e devolve até 200 linhas. Use para qualquer número que as outras ferramentas não trazem. Regras: um único SELECT (ou WITH … SELECT); nomes com espaço/maiúscula entre aspas duplas; datas DATE com to_char(col, \'YYYY-MM-DD\'); valores em texto ("R$ 1.200") convertem com replace(regexp_replace(col, \'[^0-9,]\', \'\', \'g\'), \',\', \'.\')::numeric; agregue no SQL em vez de trazer milhares de linhas. Se der erro, leia a mensagem e corrija.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          sql: { type: 'string', description: 'A consulta SELECT' },
+          motivo: { type: 'string', description: 'O que você quer descobrir com ela (uma frase)' },
+        },
+        required: ['sql'],
+        additionalProperties: false,
+      },
+    },
+    run: async (pool, input, ctx) => {
+      let sql = String(input?.sql || '').trim().replace(/;\s*$/, '');
+      if (!/^(select|with)\b/i.test(sql)) return { erro: 'Só SELECT ou WITH … SELECT.' };
+      if (sql.includes(';')) return { erro: 'Uma consulta só, sem ";" no meio.' };
+      if (/\b(pg_\w+|lo_\w+|dblink\w*|set_config|current_setting|copy|query_to_xml\w*|txid_\w+|inet_\w+)\b|information_schema/i.test(sql)) {
+        return { erro: 'Função não permitida na consulta.' };
+      }
+      const cli = await pool.connect();
+      try {
+        await cli.query('BEGIN READ ONLY');
+        await cli.query(`SET LOCAL statement_timeout = '20s'`);
+        const plano = (await cli.query(`EXPLAIN (VERBOSE, FORMAT JSON) ${sql}`)).rows[0]['QUERY PLAN'];
+        const tabelas = new Set<string>();
+        const anda = (no: any) => {
+          if (!no || typeof no !== 'object') return;
+          if (no['Relation Name']) tabelas.add(`${no['Schema'] || 'public'}.${no['Relation Name']}`);
+          for (const v of Object.values(no)) if (Array.isArray(v)) v.forEach(anda); else if (v && typeof v === 'object') anda(v);
+        };
+        anda(plano);
+        const negadas = [...tabelas].filter(t => !podeLer(ctx.gerente, t));
+        if (negadas.length) {
+          await cli.query('ROLLBACK');
+          return { erro: `Fora da sua área (ou proibida): ${negadas.join(', ')}. Veja ver_tabelas.` };
+        }
+        const r = await cli.query(`SELECT * FROM (${sql}) AS _consulta LIMIT 201`);
+        await cli.query('ROLLBACK');
+        const linhas = r.rows.slice(0, 200).map((l: any) => {
+          const o: any = {};
+          for (const [k, v] of Object.entries(l)) {
+            if (v instanceof Date) o[k] = v.toISOString();
+            else if (typeof v === 'string' && v.length > 400) o[k] = v.slice(0, 400) + '…';
+            else o[k] = v;
+          }
+          return o;
+        });
+        let saida: any = { linhas, total: linhas.length, cortado: r.rows.length > 200, tabelas: [...tabelas] };
+        let json = JSON.stringify(saida);
+        while (json.length > 60000 && saida.linhas.length > 10) {
+          saida = { ...saida, linhas: saida.linhas.slice(0, Math.floor(saida.linhas.length / 2)), cortado: true };
+          json = JSON.stringify(saida);
+        }
+        if (saida.cortado) saida.obs = 'Resultado cortado — agregue (GROUP BY) ou filtre mais.';
+        return saida;
+      } catch (e: any) {
+        try { await cli.query('ROLLBACK'); } catch { /* já fechada */ }
+        return { erro: String(e?.message || e).slice(0, 400) };
+      } finally {
+        cli.release();
+      }
     },
   },
 
@@ -718,6 +1030,7 @@ Como trabalhar:
 - Valores em reais no formato R$ 12.345,67. Datas em DD/MM.
 - Formatação: parágrafos curtos, listas com "- " e **negrito** para o número que importa. Sem tabelas largas.
 - Ferramentas se usam chamando de verdade (tool use), nunca escrevendo a chamada no texto. Não inclua tags XML internas na resposta.
+- Você tem acesso de leitura a todos os dados da sua área. Comece pelas ferramentas prontas (já trazem as regras da casa); quando a pergunta pede algo que elas não trazem, use ver_tabelas e consultar_banco e responda com o número — nunca diga que "não tem acesso" sem antes procurar no banco. Diga de qual tabela veio o número.
 
 Memória: tudo o que a pessoa conversa com você fica salvo. Você tem uma memória permanente (lista abaixo, quando houver) que vale acima das suas suposições.
 - Sempre que a pessoa disser algo que deve valer depois — preferência, correção ao seu trabalho, fato que o sistema não mostra, decisão, plano, contexto de cliente ou de alguém do time — chame lembrar na hora, sem pedir licença, e diga numa frase curta que anotou.
@@ -769,9 +1082,9 @@ const GERENTES: Gerente[] = [
   },
   {
     id: 'operacional', nome: 'Operacional', area: 'Operacional',
-    descricao: 'Resultado dos projetos, evolução da carteira e retenção.',
+    descricao: 'Resultado dos projetos, investimento sob gestão, churn e retenção.',
     papeis: p => ['superadmin', 'admin', 'diretor-operacional', 'gerente-operacional'].includes(p),
-    prompt: `Você é o gerente operacional da Grape Mídia. Acompanha a carteira de clientes em gestão de tráfego: resultado de cada projeto (BOM, OK, RUIM), gargalos, responsáveis e clientes em risco de sair. Um projeto RUIM por muito tempo costuma virar pedido de saída — aponte quais e de quem são.`,
+    prompt: `Você é o gerente operacional da Grape Mídia. Acompanha a carteira de clientes em gestão de tráfego: resultado de cada projeto (BOM, OK, RUIM), gargalos, responsáveis e clientes em risco de sair. Também responde investimento sob gestão por head (ferramenta investimento_por_head — a verba mensal de anúncio dos clientes, igual ao card do Dashboard) e churn: quantos saíram, de quem, por quê, evitáveis (ferramenta churns). Um projeto RUIM por muito tempo costuma virar pedido de saída — aponte quais e de quem são.`,
   },
   {
     id: 'marketing', nome: 'Marketing', area: 'Marketing',

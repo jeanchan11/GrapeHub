@@ -15,7 +15,7 @@ import { setupDispatchRoutes } from "./src/routes/dispatch";
 import { setupAsaasSyncRoutes, runAsaasSync } from "./src/routes/asaas-sync";
 import { setupBillsRoutes, syncSicrediBillEntry, categorizeMovements, CARD_ACCOUNTS } from "./src/routes/bills";
 import { setupDreLancamentosRoutes } from "./src/routes/dre-lancamentos";
-import { migrateCrmReunioes, guardarColunasApagadas, sqlReunioesMarcadas } from "./src/routes/crm-reunioes";
+import { migrateCrmReunioes, guardarColunasApagadas, sqlReunioesMarcadas, sqlPassouReuniao } from "./src/routes/crm-reunioes";
 import { setupFunilMetaRoutes } from "./src/routes/funil-meta";
 import { setupAlertaSaldoRoutes } from './src/routes/alerta-saldo';
 import { setupMenuPastaEmPastaRoutes } from './src/routes/menu-pasta-em-pasta';
@@ -23,6 +23,14 @@ import { setupClientesMapaRoutes } from './src/routes/clientes-mapa';
 import { setupClienteHistoricoRoutes } from './src/routes/cliente-historico';
 import { setupFechamentoDetalheRoutes } from './src/routes/fechamento-detalhe';
 import { setupGerentesRoutes } from './src/routes/gerentes';
+import { setupRoadmapIaRoutes } from './src/routes/roadmap-ia';
+import { setupCatalogoAcoesRoutes } from './src/routes/catalogo-acoes';
+import { setupCrmOrdemCardsRoutes } from './src/routes/crm-ordem-cards';
+import { setupFunilMetasRoutes } from './src/routes/funil-metas';
+import { setupMarketingExtrasRoutes } from './src/routes/marketing-extras';
+import { setupClaudeConectorRoutes } from './src/routes/claude-conector';
+import { setupNotasOtimizacaoRoutes } from './src/routes/notas-otimizacao';
+import { sqlLeadConta, sqlFormConta, migrarLeadsValidos } from './src/routes/leads-validos';
 import { setupFechamentoRoutes, mesFechado, mesFechadoDoLancamento, msgMesFechado, foraDeMesFechado } from "./src/routes/fechamento";
 import { migrateBillCategory } from "./src/routes/bill-category";
 import { setupBolaoRoutes } from "./src/routes/bolao";
@@ -252,6 +260,7 @@ const PUBLIC_ROUTES: Array<{ method?: string; pattern: RegExp }> = [
   { pattern: /^\/api\/nps\/submit$/, method: 'POST' },
   { pattern: /^\/api\/crm-comercial\/webhook$/, method: 'POST' },
   { pattern: /^\/api\/public\// },
+  { pattern: /^\/api\/claude\/mcp(\/|$)/ }, // conector do Claude: quem autentica é a chave (claude-conector.ts)
   { pattern: /^\/api\/crm\/webhooks\/trigger\/whatsapp\// },
   { pattern: /^\/api\/hiring\/public\// },
   { pattern: /^\/api\/hiring\/candidates\/\d+\/saboteurs$/ },
@@ -3880,15 +3889,9 @@ async function startServer() {
           // 2. Handle Products
           if (p.products && Array.isArray(p.products)) {
             console.log(`[SAVE] Processando ${p.products.length} produtos para o projeto ${p.id}`);
-            // Get current product IDs to delete those not in the request
-            const currentProductIdsResult = await pool.query("SELECT id FROM products WHERE project_id = $1", [p.id]);
-            const currentProductIds = currentProductIdsResult.rows.map(r => r.id);
-            const incomingProductIds = p.products.map(prod => prod.id);
-            const productsToDelete = currentProductIds.filter(id => !incomingProductIds.includes(id));
-
-            if (productsToDelete.length > 0) {
-              await pool.query("DELETE FROM products WHERE id = ANY($1)", [productsToDelete]);
-            }
+            // (27/11/2026) Não apaga mais produto "que não veio na requisição": uma tela aberta antes de alguém
+            // criar um produto apagava esse produto no próximo salvamento. Excluir produto é só pela lixeira
+            // (DELETE /api/products/:id), que a tela já usa.
 
             for (const prod of p.products) {
               try {
@@ -3931,15 +3934,9 @@ async function startServer() {
               // 3. Handle Optimizations
               if (prod.optimizations && Array.isArray(prod.optimizations)) {
                 console.log(`[SAVE] Processando ${prod.optimizations.length} otimizações para o produto ${prod.id}`);
-                const currentOptIdsResult = await pool.query("SELECT id FROM optimizations WHERE product_id = $1", [prod.id]);
-                const currentOptIds = currentOptIdsResult.rows.map(r => r.id);
-                const incomingOptIds = prod.optimizations.map(o => o.id);
-                const optsToDelete = currentOptIds.filter(id => !incomingOptIds.includes(id));
-
-                if (optsToDelete.length > 0) {
-                  await pool.query("DELETE FROM optimizations WHERE id = ANY($1)", [optsToDelete]);
-                }
-
+                // (27/11/2026) Não apaga mais nota "que a tela não conhece": quem estava com a página aberta antes de
+                // outra pessoa anotar apagava a nota dela no próximo salvamento, sem aviso. Apagar nota é só pela
+                // lixeira (DELETE /api/optimizations/:id — src/routes/notas-otimizacao.ts). Aqui só cria/atualiza.
                 for (const opt of prod.optimizations) {
                   try {
                     await pool.query(
@@ -10462,7 +10459,7 @@ app.get("/api/todos", async (req, res) => {
           COUNT(*)::int                                                                        AS total_leads,
           COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") <> 'Menos de R$ 10 mil' AND "FATURAMENTO" IS NOT NULL AND TRIM("FATURAMENTO") <> '')::int AS leads_qualificados
          FROM formulario
-         ${dateFilter}`,
+         ${dateFilter ? `${dateFilter} AND ${sqlFormConta()}` : `WHERE ${sqlFormConta()}`}`,
         dateParams
       );
 
@@ -10471,9 +10468,12 @@ app.get("/api/todos", async (req, res) => {
         `SELECT
           TO_CHAR(day, 'YYYY-MM-DD')    AS date,
           COUNT(*)::int                  AS leads,
-          COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") <> 'Menos de R$ 10 mil' AND "FATURAMENTO" IS NOT NULL AND TRIM("FATURAMENTO") <> '')::int AS qualificados
+          COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") <> 'Menos de R$ 10 mil' AND "FATURAMENTO" IS NOT NULL AND TRIM("FATURAMENTO") <> '')::int AS qualificados,
+          -- Faturamento acima de R$ 10 mil = as três faixas do formulário, nomeadas (o campo também tem respostas
+          -- antigas de tempo de OAB, "Mais de 5 anos", que o "qualificados" acima conta por engano)
+          COUNT(*) FILTER (WHERE TRIM("FATURAMENTO") IN ('De R$10 a R$20 mil', 'De R$20 a R$50 mil', 'Acima de R$50 mil'))::int AS acima_10k
          FROM formulario
-         ${dateFilter}
+         ${dateFilter ? `${dateFilter} AND ${sqlFormConta()}` : `WHERE ${sqlFormConta()}`}
          GROUP BY day ORDER BY day`,
         dateParams
       );
@@ -10484,7 +10484,7 @@ app.get("/api/todos", async (req, res) => {
           "NICHO"        AS nicho,
           COUNT(*)::int  AS total
          FROM formulario
-         ${dateFilter}
+         ${dateFilter ? `${dateFilter} AND ${sqlFormConta()}` : `WHERE ${sqlFormConta()}`}
          GROUP BY "NICHO"
          ORDER BY total DESC`,
         dateParams
@@ -11587,7 +11587,7 @@ app.get("/api/todos", async (req, res) => {
               : 'COUNT(*)';
 
             const q = await pool.query(
-              `SELECT ${agg} AS total FROM crm_comercial_leads ${where}`,
+              `SELECT ${agg} AS total FROM crm_comercial_leads ${where} AND ${sqlLeadConta()}`,
               params
             );
             valorAtual = Number(q.rows[0]?.total || 0);
@@ -11921,7 +11921,7 @@ app.get("/api/todos", async (req, res) => {
         paramIdx++;
       }
       
-      query += " ORDER BY created_at DESC";
+      query += " ORDER BY (ordem IS NULL) DESC, ordem ASC, created_at DESC"; // ordem da tela (crm-ordem-cards.ts); sem ordem = novo, no topo
       const result = await pool.query(query, params);
       res.json(result.rows);
     } catch (err) {
@@ -14136,10 +14136,10 @@ app.get("/api/todos", async (req, res) => {
 
       // 4) Novos Leads Comerciais
       const leadsHojeRes = await pool.query(
-        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE created_at::date = CURRENT_DATE`
+        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE created_at::date = CURRENT_DATE AND ${sqlLeadConta()}`
       );
       const leadsMesRes = await pool.query(
-        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE TO_CHAR(created_at, 'YYYY-MM') = $1`,
+        `SELECT COUNT(*)::int as count FROM crm_comercial_leads WHERE TO_CHAR(created_at, 'YYYY-MM') = $1 AND ${sqlLeadConta()}`,
         [currentMonth]
       );
       const leadsRecentesRes = await pool.query(
@@ -14465,28 +14465,21 @@ app.get("/api/todos", async (req, res) => {
       ).catch(() => ({ rows: [] as any[] }));
       const perdidosKanbanId = perdidosKanban.rows[0]?.id || null;
 
-      const lossReasonsMonth = comercialKanbanId ? await pool.query(`
+      // Motivos de perda da aba Vendas (26/11/2026, Jean): só quem perdeu DEPOIS de passar por "Reunião Marcada"
+      // (em qualquer kanban). Quem perdeu antes da reunião aparece na aba Marketing (/api/marketing-extras).
+      const lossReasonsMonth = await pool.query(`
         SELECT
           COALESCE(lr.name, 'Sem motivo') AS name,
           COUNT(cl.id) AS total
         FROM crm_comercial_leads cl
         LEFT JOIN crm_comercial_loss_reasons lr ON cl.loss_reason_id = lr.id
         WHERE cl.is_lost = true
-          AND (
-            cl.kanban_id::text = $3::text
-            OR (
-              $4::text IS NOT NULL AND cl.kanban_id::text = $4::text 
-              AND cl.coluna::text IN (
-                SELECT id::text FROM crm_comercial_columns 
-                WHERE kanban_id::text = $4::text AND (LOWER(title) LIKE '%venda%' OR LOWER(title) LIKE '%comercial%') AND LOWER(title) NOT LIKE '%pr%'
-              )
-            )
-          )
+          AND ${sqlPassouReuniao('cl')}
           AND cl.updated_at >= $1 AND cl.updated_at <= ($2::date + interval '1 day')
-          ${vendedorId ? 'AND cl.responsavel_id = $5' : ''}
+          ${vendedorId ? 'AND cl.responsavel_id = $3' : ''}
         GROUP BY lr.name
         ORDER BY total DESC
-      `, [startDate, endDate, comercialKanbanId, perdidosKanbanId, ...vendedorParam]) : { rows: [] as any[] };
+      `, [startDate, endDate, ...vendedorParam]);
 
       // Motivos de Perda — apenas Pré-vendas
 
@@ -14516,14 +14509,14 @@ app.get("/api/todos", async (req, res) => {
       const leadsMonth = await pool.query(`
         SELECT COUNT(*) AS total
         FROM crm_comercial_leads
-        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
       `, [startDate, endDate]);
 
       // Leads do mês anterior
       const leadsPrev = await pool.query(`
         SELECT COUNT(*) AS total
         FROM crm_comercial_leads
-        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
       `, [prevStart, prevEnd]);
 
       // Leads por dia (para gráfico diário)
@@ -14532,7 +14525,7 @@ app.get("/api/todos", async (req, res) => {
           created_at::date AS dia,
           COUNT(*) AS total
         FROM crm_comercial_leads
-        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+        WHERE created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
         GROUP BY created_at::date
         ORDER BY dia ASC
       `, [startDate, endDate]);
@@ -14595,17 +14588,17 @@ app.get("/api/todos", async (req, res) => {
         WITH lead_columns AS (
           SELECT id as lead_id, coluna::text as col_id 
           FROM crm_comercial_leads 
-          WHERE kanban_id::text = $3::text AND created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+          WHERE kanban_id::text = $3::text AND created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
           UNION
           SELECT l.id as lead_id, h.to_coluna::text as col_id 
           FROM crm_comercial_leads l 
           JOIN crm_comercial_history h ON h.lead_id = l.id 
-          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.to_coluna IS NOT NULL
+          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.to_coluna IS NOT NULL AND ${sqlLeadConta('l')}
           UNION
           SELECT l.id as lead_id, h.from_coluna::text as col_id 
           FROM crm_comercial_leads l 
           JOIN crm_comercial_history h ON h.lead_id = l.id 
-          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.from_coluna IS NOT NULL
+          WHERE l.kanban_id::text = $3::text AND l.created_at >= $1 AND l.created_at <= ($2::date + interval '1 day') AND h.from_coluna IS NOT NULL AND ${sqlLeadConta('l')}
         )
         SELECT c.title, c.order_index, COUNT(DISTINCT lc.lead_id) as total
         FROM crm_comercial_columns c
@@ -14620,7 +14613,7 @@ app.get("/api/todos", async (req, res) => {
         SELECT COALESCE(NULLIF(origem, ''), 'Desconhecido') as origem, COUNT(id) as total
         FROM crm_comercial_leads
         WHERE kanban_id::text = $3::text
-          AND created_at >= $1 AND created_at <= ($2::date + interval '1 day')
+          AND created_at >= $1 AND created_at <= ($2::date + interval '1 day') AND ${sqlLeadConta()}
         GROUP BY COALESCE(NULLIF(origem, ''), 'Desconhecido')
         ORDER BY total DESC
       `, [startDate, endDate, preVendasKanbanId]) : { rows: [] as any[] };
@@ -19115,6 +19108,14 @@ ${instrucoes_extras ? `# INSTRUÇÕES ADICIONAIS\n${instrucoes_extras}` : ''}
   setupClienteHistoricoRoutes(app, pool);
   setupFechamentoDetalheRoutes(app, pool);
   setupGerentesRoutes(app, pool);
+  setupRoadmapIaRoutes(app, pool);
+  setupCatalogoAcoesRoutes(app, pool);
+  setupCrmOrdemCardsRoutes(app, pool);
+  setupFunilMetasRoutes(app, pool);
+  setupMarketingExtrasRoutes(app, pool);
+  setupClaudeConectorRoutes(app, pool);
+  setupNotasOtimizacaoRoutes(app, pool);
+  migrarLeadsValidos(pool);
   migrateCrmReunioes(pool).catch((e: any) => console.error("[crm-reunioes] migrate:", e.message));
   await migrateCursos(pool).catch((e: any) => console.warn('[cursos] migrate:', e.message));
   setupCursosRoutes(app, pool);

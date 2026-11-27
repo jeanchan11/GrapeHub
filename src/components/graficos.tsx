@@ -1,4 +1,6 @@
-import React, { useState, type ReactNode } from 'react';
+import React, { createContext, useContext, useState, type ReactNode } from 'react';
+import { Maximize2 } from 'lucide-react';
+import { Modal } from './ui/Modal';
 import './graficos.css';
 
 /**
@@ -31,6 +33,31 @@ function Dica({ x, y, titulo, linhas, embaixo = false }: { x: number; y: string;
   );
 }
 
+// ── Ampliar no clique (26/11/2026, Dashboard Comercial) ─────────────────────────
+// Dentro de <AmpliarCartoes>, clicar num Cartao ou CartaoKpi abre o mesmo conteúdo num popup grande.
+// Os gráficos ocupam a altura do contêiner (h-full), então no popup crescem sozinhos. Clique em
+// botão, link, linha de tabela ou item clicável de gráfico (data-sem-ampliar) não abre o popup.
+const AmpliarContexto = createContext(false);
+export function AmpliarCartoes({ children }: { children: ReactNode }) {
+  return <AmpliarContexto.Provider value={true}>{children}</AmpliarContexto.Provider>;
+}
+const NAO_AMPLIA = 'button, a, input, select, textarea, label, tr, [role="button"], [data-sem-ampliar], .recharts-legend-item';
+function useAmpliar() {
+  const ativo = useContext(AmpliarContexto);
+  const [aberto, setAberto] = useState(false);
+  const aoClicar = (e: React.MouseEvent) => {
+    if (!ativo || (e.target as HTMLElement).closest?.(NAO_AMPLIA)) return;
+    // Clique dentro do próprio popup (portal) também sobe pelo React até o cartão: ignora
+    if (!(e.currentTarget as HTMLElement).contains(e.target as Node)) return;
+    if (window.getSelection()?.toString()) return; // estava selecionando texto
+    setAberto(true);
+  };
+  return { ativo, aberto, abrir: aoClicar, fechar: () => setAberto(false) };
+}
+const IconeAmpliar = () => (
+  <Maximize2 size={14} className="pointer-events-none absolute right-4 top-4 text-slate-400 opacity-0 transition-opacity group-hover/ampliar:opacity-100" />
+);
+
 /** Cartão branco sem borda, cantos de 22px e sombra longa — a "pele" do painel de teste. */
 export function Cartao({ titulo, legenda, acao, children, className = '', semPadding = false }: {
   titulo?: ReactNode;
@@ -40,8 +67,11 @@ export function Cartao({ titulo, legenda, acao, children, className = '', semPad
   className?: string;
   semPadding?: boolean;
 }) {
+  const amp = useAmpliar();
   return (
-    <div className={`gf-cartao flex min-h-0 flex-col ${semPadding ? '' : 'p-5'} ${className}`}>
+    <div className={`gf-cartao flex min-h-0 flex-col ${semPadding ? '' : 'p-5'} ${amp.ativo ? 'group/ampliar relative cursor-zoom-in' : ''} ${className}`}
+      onClick={amp.ativo ? amp.abrir : undefined}>
+      {amp.ativo && <IconeAmpliar />}
       {(titulo || acao) && (
         <div className={`flex shrink-0 items-start justify-between gap-3 ${semPadding ? 'px-5 pt-5' : ''} ${legenda ? 'mb-1' : 'mb-4'}`}>
           <h2 className="text-[15px] font-semibold tracking-tight text-dark-text">{titulo}</h2>
@@ -50,6 +80,14 @@ export function Cartao({ titulo, legenda, acao, children, className = '', semPad
       )}
       {legenda && <p className={`mb-4 shrink-0 text-[12.5px] ${TXT_FRACO} ${semPadding ? 'px-5' : ''}`}>{legenda}</p>}
       {children}
+      {amp.ativo && (
+        <Modal isOpen={amp.aberto} onClose={amp.fechar} maxWidth="max-w-6xl" title={titulo || undefined}>
+          <AmpliarContexto.Provider value={false}>
+            {legenda && <p className={`-mt-2 mb-5 text-[13px] ${TXT_FRACO}`}>{legenda}</p>}
+            <div className="flex h-[62vh] min-h-[360px] flex-col overflow-auto cursor-default">{children}</div>
+          </AmpliarContexto.Provider>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -155,6 +193,7 @@ export function Anel({
                 cx="60" cy="60" r={R}
                 onMouseEnter={() => setFoco(i)}
                 onClick={() => clicar(s)}
+                {...(aoClicar ? { 'data-sem-ampliar': '' } : {})}
                 className={`gf-anel-arco ${foco === i ? 'gf-em-foco' : ''} ${foco != null && foco !== i ? 'gf-apagado' : ''}`}
                 style={{ stroke: s.cor, strokeDasharray: `${comp} ${C}`, strokeDashoffset: -acumulado, animationDelay: `${i * 90}ms` }}
               />
@@ -176,6 +215,7 @@ export function Anel({
             key={s.rotulo}
             onMouseEnter={() => setFoco(i)}
             onClick={() => clicar(s)}
+            {...(aoClicar ? { 'data-sem-ampliar': '' } : {})}
             className={`gf-item flex items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] ${aoClicar ? 'cursor-pointer' : ''} ${foco === i ? 'bg-violet-500/5' : ''} ${foco != null && foco !== i ? 'opacity-50' : ''}`}
           >
             <i className="h-2.5 w-2.5 shrink-0 rounded-full transition-transform" style={{ background: s.cor, boxShadow: `0 0 0 3px color-mix(in srgb, ${s.cor} 18%, transparent)`, transform: foco === i ? 'scale(1.3)' : undefined }} />
@@ -209,6 +249,7 @@ export function ListaDeBarras({
         <li
           key={`${it.rotulo}-${i}`}
           onClick={() => aoClicar?.(it.chave ?? it.rotulo)}
+          {...(aoClicar ? { 'data-sem-ampliar': '' } : {})}
           className={`gf-item group -mx-2 grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 rounded-xl px-2 py-1.5 hover:bg-violet-500/5 ${aoClicar ? 'cursor-pointer' : ''}`}
         >
           <span className={`min-w-0 truncate text-[13px] font-medium ${TXT_FRACO} transition-colors group-hover:text-dark-text`} title={it.rotulo}>{it.rotulo}</span>
@@ -277,8 +318,23 @@ export function CartaoKpi({
   /** Valor é um nome, não um número: fonte normal, menor, até 2 linhas. */
   valorEmTexto?: boolean;
 }) {
+  const amp = useAmpliar();
   return (
-    <div className={`gf-cartao flex h-full min-h-0 flex-col p-5 ${alerta ? 'gf-cartao--alerta' : ''} ${className}`}>
+    <div className={`gf-cartao flex h-full min-h-0 flex-col p-5 ${alerta ? 'gf-cartao--alerta' : ''} ${amp.ativo ? 'group/ampliar relative cursor-zoom-in' : ''} ${className}`}
+      onClick={amp.ativo ? amp.abrir : undefined}>
+      {amp.ativo && <IconeAmpliar />}
+      {amp.ativo && (
+        <Modal isOpen={amp.aberto} onClose={amp.fechar} maxWidth={visual ? 'max-w-5xl' : 'max-w-md'} title={titulo}>
+          <AmpliarContexto.Provider value={false}>
+            <div className="flex flex-col cursor-default">
+              {pilula && <span className={`pilula-cartao self-start ${alerta ? 'pilula-cartao--alerta' : ''}`}>{pilula}</span>}
+              <div className={valorEmTexto ? 'mt-3 text-[28px] font-semibold leading-tight text-dark-text' : 'numero mt-3 text-[56px] leading-none text-dark-text'}>{valor}</div>
+              {apoio && <div className={`mt-3 text-[14px] ${TXT_FRACO}`}>{apoio}</div>}
+              {visual && <div className="mt-6 flex h-[46vh] min-h-[260px] flex-col justify-end">{visual}</div>}
+            </div>
+          </AmpliarContexto.Provider>
+        </Modal>
+      )}
       <div className="flex min-w-0 shrink-0 items-center gap-2">
         <span className="truncate text-[15px] font-semibold tracking-tight text-dark-text">{titulo}</span>
         {pilula && <span className={`pilula-cartao ${alerta ? 'pilula-cartao--alerta' : ''}`}>{pilula}</span>}
@@ -479,6 +535,7 @@ export function BarrasPorCategoria({
               key={`${it.rotulo}-${i}`}
               onMouseEnter={() => setFoco(i)}
               onClick={() => aoClicar?.(it.chave ?? it.rotulo)}
+              {...(aoClicar ? { 'data-sem-ampliar': '' } : {})}
               className={`gf-categoria flex h-full min-w-0 max-w-[88px] flex-1 flex-col items-center justify-end ${aoClicar ? 'cursor-pointer' : ''} ${foco === i ? 'gf-em-foco' : ''}`}
             >
               <span className="numero mb-1.5 whitespace-nowrap text-[12px] text-dark-text">{formato(it.valor)}</span>
