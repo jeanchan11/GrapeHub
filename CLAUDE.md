@@ -817,6 +817,16 @@ Não há CI. O processo é manual e tem uma pegadinha:
   só por `DELETE /api/products/:id` (a lixeira já usava) e nota só por `DELETE /api/optimizations/:id`
   (`src/routes/notas-otimizacao.ts`, chamado pelas lixeiras de `ProjectsModule` e `DashboardOperacional`). Quem montar
   outra tela que apaga produto/nota tirando do array e salvando o projeto precisa chamar a rota de exclusão.
+- **Lead ganho no AdvChat → Onboarding + Cliente Ativo** (02/12/2026, o comercial está migrando para o AdvChat):
+  `POST /api/integracoes/advchat/lead-ganho?token=` (`src/routes/lead-ganho.ts`, pública em `PUBLIC_ROUTES`; token =
+  env `ADVCHAT_WEBHOOK_TOKEN`, comparado em tempo constante; sem env configurada = sempre 401). As ações
+  `create_client`/`create_onboarding` da automação do CRM e o webhook chamam as MESMAS funções
+  (`criarClienteAtivo`, `criarOnboardingOperacional`) — mudou a regra, mude lá. Idempotente por ticket
+  (`advchat_ganhos`, reserva com `ON CONFLICT` numa transação; responde `ja_existia: true`). Log em `automation_logs`
+  (`automation_id` NULL, nome "AdvChat → Onboarding + Cliente Ativo"). `onboarding_tasks.produto` é JSON `{name,color}`
+  (a tela faz `JSON.parse`); o AdvChat manda a etiqueta em texto e ela vira o mesmo JSON. Cliente existente com o mesmo
+  nome não é recriado (devolve o id dele). Testado com ROLLBACK — o banco local é o de produção, não teste com curl de
+  verdade.
 - **Roadmap IA** (19/11/2026, página `roadmap-ia` no Hub Operacional, template `roadmap-ia` → `src/pages/RoadmapIA.tsx` +
   `src/routes/roadmap-ia.ts`): acompanha as IAs de fechamento do CRM da Grape. Quadro por etapa (ideia → desenvolvimento →
   testes → no ar, + pausada; arrastar muda a etapa — `@dnd-kit/core`), popup com Visão geral, Testes e Histórico. Tabelas

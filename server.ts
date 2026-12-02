@@ -21,6 +21,7 @@ import { setupAlertaSaldoRoutes } from './src/routes/alerta-saldo';
 import { setupMenuPastaEmPastaRoutes } from './src/routes/menu-pasta-em-pasta';
 import { setupClientesMapaRoutes } from './src/routes/clientes-mapa';
 import { setupClienteHistoricoRoutes } from './src/routes/cliente-historico';
+import { setupLeadGanhoRoutes, criarClienteAtivo, criarOnboardingOperacional, type DadosGanho } from './src/routes/lead-ganho';
 import { setupFechamentoDetalheRoutes } from './src/routes/fechamento-detalhe';
 import { setupGerentesRoutes } from './src/routes/gerentes';
 import { setupRoadmapIaRoutes } from './src/routes/roadmap-ia';
@@ -283,6 +284,7 @@ const PUBLIC_ROUTES: Array<{ method?: string; pattern: RegExp }> = [
   { pattern: /^\/api\/meta-thumb$/, method: 'GET' }, // proxy de thumbnail do Meta (host restrito a fbcdn) — usado na rasterização do relatório PDF
   { pattern: /^\/api\/file-download$/, method: 'GET' }, // proxy de download (host restrito ao Firebase Storage; a URL já carrega o token)
   { pattern: /^\/api\/forms\/webhook$/, method: 'POST' }, // webhook do app de formulário (autenticado por ?token=)
+  { pattern: /^\/api\/integracoes\/advchat\/lead-ganho$/, method: 'POST' }, // ganho vindo do AdvChat (autenticado por ?token=, lead-ganho.ts)
 ];
 
 function isPublicRoute(method: string, path: string): boolean {
@@ -3148,7 +3150,8 @@ async function startServer() {
 
   // Request Logging Middleware
   app.use((req, res, next) => {
-    console.log(`[${new Date().toISOString()}] ${req.method} ${req.url}`);
+    // Webhooks autenticados por ?token= (AdvChat, formulário) não podem deixar o segredo no log
+    console.log(`[${new Date().toISOString()}] ${req.method} ${req.url.replace(/([?&](?:token|key|secret)=)[^&]*/gi, '$1***')}`);
     next();
   });
   // ── Motor de Automações ─────────────────────────────────────────────────────
@@ -3359,118 +3362,43 @@ async function startServer() {
               );
               console.log(`[Automação] clear_open_tasks: ${deleted.rowCount} atividade(s) removida(s) do lead ${leadId}`);
 
-            } else if (actionType === 'create_client') {
-              // Cria um cliente em Clientes Ativos a partir dos dados do lead
-              const clientName = lead.form_nome_fantasia || lead.nome || lead.form_nome_completo || 'Novo Cliente';
-              const clientPhone = lead.telefone || lead.form_telefone_whatsapp || '';
-              const clientEmail = lead.email || '';
-              const clientLocation = lead.form_cidade || lead.office_location || '';
-              const clientId = `lead-${leadId}-${Date.now()}`;
-              const startDate = new Date().toISOString().slice(0, 10);
-
-              // Verifica se já existe um cliente com o mesmo nome para evitar duplicatas
-              const existingClient = await pool.query(
-                `SELECT id FROM clients WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1`,
-                [clientName]
-              );
-
-              if (existingClient.rows.length > 0) {
-                console.log(`[Automação] create_client: cliente "${clientName}" já existe (id: ${existingClient.rows[0].id}), pulando criação`);
-              } else {
-                await pool.query(
-                  `INSERT INTO clients (id, name, email, phone, status, start_date, location)
-                   VALUES ($1, $2, $3, $4, 'Ativo', $5, $6)`,
-                  [clientId, clientName, clientEmail, clientPhone, startDate, clientLocation]
-                );
-                console.log(`[Automação] create_client: cliente "${clientName}" criado com id ${clientId}`);
-              }
-            } else if (actionType === 'create_onboarding') {
-              const clientName = lead.form_nome_fantasia || lead.nome || lead.form_nome_completo || 'Novo Cliente';
-              const nomeCompleto = lead.form_nome_completo || null;
-              const telefone = lead.telefone || lead.form_telefone_whatsapp || null;
-              const cidade = lead.form_cidade || lead.office_location || null;
-              
+            } else if (actionType === 'create_client' || actionType === 'create_onboarding') {
+              // Mesma lógica do webhook do AdvChat — as duas pontas chamam src/routes/lead-ganho.ts
               const tags = Array.isArray(lead.tags) ? lead.tags : [];
-              const produtoTag = tags.length > 0 ? tags[0] : null;
-
-              // Busca a reunião mais recente do lead para levar as Informações da Reunião ao onboarding.
-              // O card de onboarding espera meeting_info como JSON: { date, title, responsible, responsible_avatar, local, link, niche, closings, goal, notes }
-              let meetingInfoJson: string | null = null;
-              try {
-                const mtgRes = await pool.query(
-                  `SELECT title, meeting_date, responsible_name, responsible_avatar, notes,
-                          office_location, reunion_link, reunion_niche, monthly_closings, closing_goal
-                   FROM crm_comercial_meetings WHERE lead_id = $1 ORDER BY meeting_date DESC, created_at DESC LIMIT 1`,
-                  [leadId]
-                );
-                if (mtgRes.rows.length > 0) {
-                  const m = mtgRes.rows[0];
-                  meetingInfoJson = JSON.stringify({
-                    date: m.meeting_date,
-                    title: m.title,
-                    responsible: m.responsible_name,
-                    responsible_avatar: m.responsible_avatar,
-                    local: m.office_location,
-                    link: m.reunion_link,
-                    niche: m.reunion_niche,
-                    closings: m.monthly_closings,
-                    goal: m.closing_goal,
-                    notes: m.notes,
-                  });
-                }
-              } catch (e: any) {
-                console.warn('[Automação] create_onboarding: falha ao buscar reunião do lead:', e.message);
-              }
-
-              // Verifica se já existe tarefa de onboarding para este lead (evita duplicatas)
-              const existingOnboarding = await pool.query(
-                `SELECT id, produto, meeting_info FROM onboarding_tasks
-                 WHERE LOWER(TRIM(client_name)) = LOWER(TRIM($1))
-                   AND type = 'operacional'
-                   AND created_at > NOW() - INTERVAL '1 hour'
-                 LIMIT 1`,
-                [clientName]
-              );
-
-              if (existingOnboarding.rows.length > 0) {
-                // Já existe — atualiza produto e/ou Informações da Reunião se estiverem faltando
-                const existing = existingOnboarding.rows[0];
-                if (produtoTag && !existing.produto) {
-                  await pool.query(`UPDATE onboarding_tasks SET produto = $1 WHERE id = $2`, [produtoTag, existing.id]);
-                }
-                if (meetingInfoJson && !existing.meeting_info) {
-                  await pool.query(`UPDATE onboarding_tasks SET meeting_info = $1 WHERE id = $2`, [meetingInfoJson, existing.id]);
-                }
-                console.log(`[Automação] create_onboarding: tarefa já existia para "${clientName}", atualizada (produto/reunião se faltavam)`);
+              const tag0 = tags.length > 0 ? tags[0] : null;
+              const dados: DadosGanho = {
+                clientName: lead.form_nome_fantasia || lead.nome || lead.form_nome_completo || 'Novo Cliente',
+                nomeCompleto: lead.form_nome_completo || null,
+                telefone: lead.telefone || lead.form_telefone_whatsapp || null,
+                email: lead.email || null,
+                cidade: lead.form_cidade || lead.office_location || null,
+                // A etiqueta do lead é {name,color}; gravada como JSON, como sempre foi
+                produto: tag0 == null ? null : (typeof tag0 === 'object' ? JSON.stringify(tag0) : String(tag0)),
+                meetingInfoJson: null,
+              };
+              if (actionType === 'create_client') {
+                await criarClienteAtivo(pool, dados, `lead-${leadId}`);
               } else {
-                const result = await pool.query(
-                  `INSERT INTO onboarding_tasks (client_name, nome_completo, telefone_whatsapp, cidade, produto, meeting_info, status_group, type)
-                   VALUES ($1, $2, $3, $4, $5, $6, 'briefing-realizado', 'operacional') RETURNING *`,
-                  [clientName, nomeCompleto, telefone, cidade, produtoTag, meetingInfoJson]
-                );
-                const newTask = result.rows[0];
-
-                const template = await pool.query(
-                  "SELECT title, order_index, description, internal_doc FROM onboarding_template_items WHERE type = 'operacional' ORDER BY order_index ASC"
-                );
-                if (template.rows.length > 0) {
-                  const values = [];
-                  const params = [];
-                  let idx = 1;
-                  for (const item of template.rows) {
-                    values.push(`($${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++})`);
-                    params.push(newTask.id, item.title, item.order_index, item.description || null, item.internal_doc || null);
+                // Reunião mais recente do lead → "Informações da Reunião" do card de onboarding
+                try {
+                  const mtgRes = await pool.query(
+                    `SELECT title, meeting_date, responsible_name, responsible_avatar, notes,
+                            office_location, reunion_link, reunion_niche, monthly_closings, closing_goal
+                     FROM crm_comercial_meetings WHERE lead_id = $1 ORDER BY meeting_date DESC, created_at DESC LIMIT 1`,
+                    [leadId]
+                  );
+                  if (mtgRes.rows.length > 0) {
+                    const m = mtgRes.rows[0];
+                    dados.meetingInfoJson = JSON.stringify({
+                      date: m.meeting_date, title: m.title, responsible: m.responsible_name,
+                      responsible_avatar: m.responsible_avatar, local: m.office_location, link: m.reunion_link,
+                      niche: m.reunion_niche, closings: m.monthly_closings, goal: m.closing_goal, notes: m.notes,
+                    });
                   }
-                  await pool.query(
-                    `INSERT INTO onboarding_subtasks (task_id, title, order_index, description, internal_doc) VALUES ${values.join(', ')}`,
-                    params
-                  );
-                  await pool.query(
-                    `UPDATE onboarding_tasks SET subtask_count = $1 WHERE id = $2`,
-                    [template.rows.length, newTask.id]
-                  );
+                } catch (e: any) {
+                  console.warn('[Automação] create_onboarding: falha ao buscar reunião do lead:', e.message);
                 }
-                console.log(`[Automação] create_onboarding: tarefa operacional criada para lead ${leadId}`);
+                await criarOnboardingOperacional(pool, dados);
               }
             }
 
@@ -19106,6 +19034,7 @@ ${instrucoes_extras ? `# INSTRUÇÕES ADICIONAIS\n${instrucoes_extras}` : ''}
   // Clientes Ativos › Mapa: cidade de cada cliente a partir do texto livre de `location`
   setupClientesMapaRoutes(app, pool);
   setupClienteHistoricoRoutes(app, pool);
+  setupLeadGanhoRoutes(app, pool);
   setupFechamentoDetalheRoutes(app, pool);
   setupGerentesRoutes(app, pool);
   setupRoadmapIaRoutes(app, pool);
